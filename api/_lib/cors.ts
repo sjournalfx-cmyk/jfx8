@@ -11,6 +11,7 @@
 const ALLOWED_ORIGINS = new Set([
   'https://jfxjournal.site',
   'https://www.jfxjournal.site',
+  'https://jfx8.vercel.app',
   // Capacitor native shells (Android uses https://localhost with androidScheme=https)
   'https://localhost',
   'http://localhost',
