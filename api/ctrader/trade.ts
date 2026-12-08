@@ -581,6 +581,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // (another surface minted a new one). On "invalid access token" mint a
   // fresh one from the stored refresh token once and retry.
   let tokenReminted = false;
+  let tokenRemintOk = false;
+  let tokenRemintError: string | null = null;
   let accountsSeen: any[] = [];
   let accountsProbeErrorSeen: string | null = null;
   const isInvalidTokenError = (e: any) => /invalid access token|CH_ACCESS_TOKEN_INVALID|ACCESS_TOKEN/i.test(String(e?.message || e || ''));
@@ -591,9 +593,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const fresh = await loadUserCtraderAccessToken({ supabaseUrl, serviceKey, clientId, clientSecret, userId: authenticatedUserId, forceMint: true });
       if (!fresh) return false;
       accessToken = fresh.accessToken;
+      tokenRemintOk = true;
       return true;
     } catch (e: any) {
       console.error('[trade] token re-mint failed', e?.message || e);
+      tokenRemintError = String(e?.message || e);
       return false;
     }
   };
@@ -1511,8 +1515,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         error: 'ctrader_token_invalid',
         message: notGranted
           ? `This cTrader account (${accountId}) isn't authorised by your current cTrader connection. Reconnect cTrader and tick this account.`
-          : `cTrader rejected the access token${tokenReminted ? ' even after a refresh' : ''}. Disconnect and reconnect cTrader.`,
-        diag: { accountId, isDemo, reminted: tokenReminted, tokenAccounts: tokenIds, probeError: accountsProbeErrorSeen },
+          : `cTrader rejected the access token${tokenRemintOk ? ' even with a freshly issued token' : tokenRemintError ? ` and the saved connection could not be renewed (${tokenRemintError})` : ''}. Disconnect and reconnect cTrader.`,
+        diag: { accountId, isDemo, reminted: tokenReminted, remintOk: tokenRemintOk, remintError: tokenRemintError, tokenAccounts: tokenIds, probeError: accountsProbeErrorSeen },
       });
       return;
     }
