@@ -714,6 +714,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Resolve the account demo/live-aware: prefer the requested/default id, but
     // self-heal when it lives on the other host (prevents "Cannot route request").
     let accounts: Array<any> = [];
+    let accountsProbeError: string | null = null;
     try {
       const probe = await openCtraderSession(host, clientId, clientSecret, 0, accessToken);
       const accListRes = await probe.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
@@ -733,8 +734,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           if (alt) accountId = Number(alt.ctidTraderAccountId);
         }
       }
-    } catch {
+    } catch (probeErr: any) {
       // Non-fatal: fall through and let the authenticated session surface the error.
+      accountsProbeError = String(probeErr?.message || probeErr || 'account list failed');
+    }
+
+    // Fallback for listing: Spotware Connect REST lists the accounts this token
+    // was granted, without a WebSocket app-auth session.
+    if (accounts.length === 0 && (action === 'get_accounts' || action === 'accounts')) {
+      try {
+        const r = await fetch(`https://api.spotware.com/connect/tradingaccounts?access_token=${encodeURIComponent(accessToken)}`);
+        const body: any = await r.json().catch(() => ({}));
+        if (r.ok && Array.isArray(body?.data)) {
+          accounts = body.data.map((a: any) => ({
+            ctidTraderAccountId: Number(a.accountId),
+            traderLogin: a.accountNumber,
+            brokerName: a.brokerTitle || a.brokerName,
+            isLive: Boolean(a.live),
+          })).filter((a: any) => Number.isFinite(a.ctidTraderAccountId));
+          if (!accountId && accounts.length) accountId = chooseCtraderAccount(accounts, isDemo, null).accountId || null;
+        } else {
+          accountsProbeError = `${accountsProbeError ? accountsProbeError + '; ' : ''}rest HTTP ${r.status} ${body?.error?.description || body?.description || ''}`.trim();
+        }
+      } catch (restErr: any) {
+        accountsProbeError = `${accountsProbeError ? accountsProbeError + '; ' : ''}rest ${restErr?.message || 'failed'}`;
+      }
+      if (accounts.length === 0) {
+        console.error('[ctrader] get_accounts empty', accountsProbeError);
+        await auditLog(502);
+        res.status(502).json({ error: `cTrader returned no accounts${accountsProbeError ? ` (${accountsProbeError})` : ''}`, accounts: [] });
+        return;
+      }
     }
 
     // Live requests need an actually-live account; a demo-only Broker Profile
