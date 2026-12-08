@@ -581,6 +581,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // (another surface minted a new one). On "invalid access token" mint a
   // fresh one from the stored refresh token once and retry.
   let tokenReminted = false;
+  let accountsSeen: any[] = [];
+  let accountsProbeErrorSeen: string | null = null;
   const isInvalidTokenError = (e: any) => /invalid access token|CH_ACCESS_TOKEN_INVALID|ACCESS_TOKEN/i.test(String(e?.message || e || ''));
   const remintUserToken = async (): Promise<boolean> => {
     if (tokenReminted || !authenticatedUserId || !supabaseUrl || !serviceKey) return false;
@@ -773,6 +775,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // Non-fatal: fall through and let the authenticated session surface the error.
       accountsProbeError = String(probeErr?.message || probeErr || 'account list failed');
     }
+
+    accountsSeen = accounts;
+    accountsProbeErrorSeen = accountsProbeError;
 
     // Fallback for listing: Spotware Connect REST lists the accounts this token
     // was granted, without a WebSocket app-auth session.
@@ -1496,6 +1501,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             `cTrader rejected the account for this request: ${msg}. The requested account may live on the ${isDemo ? 'demo' : 'live'} host only — retry without an explicit accountId, or reconnect the account on the Connect & Import page.`
           )
         );
+      return;
+    }
+    if (isInvalidTokenError(msg)) {
+      const tokenIds = accountsSeen.map((a: any) => Number(a.ctidTraderAccountId));
+      const notGranted = accountId && tokenIds.length > 0 && !tokenIds.includes(Number(accountId));
+      await auditLog(401);
+      res.status(401).json({
+        error: 'ctrader_token_invalid',
+        message: notGranted
+          ? `This cTrader account (${accountId}) isn't authorised by your current cTrader connection. Reconnect cTrader and tick this account.`
+          : `cTrader rejected the access token${tokenReminted ? ' even after a refresh' : ''}. Disconnect and reconnect cTrader.`,
+        diag: { accountId, isDemo, reminted: tokenReminted, tokenAccounts: tokenIds, probeError: accountsProbeErrorSeen },
+      });
       return;
     }
     await auditLog(500);
