@@ -29,6 +29,7 @@ function fetchAccountsFromHost(
   accessToken: string,
   clientId: string,
   clientSecret: string,
+  errors: string[] = [],
 ): Promise<any[]> {
   return new Promise((resolve) => {
     let ws: WebSocket;
@@ -40,6 +41,7 @@ function fetchAccountsFromHost(
     }
 
     const timeout = setTimeout(() => {
+      errors.push(`${host}: timeout`);
       try { ws.close(); } catch { /* ignore */ }
       resolve([]);
     }, 15000);
@@ -71,7 +73,7 @@ function fetchAccountsFromHost(
           const p = pending.get(msg.clientMsgId)!;
           pending.delete(msg.clientMsgId);
           if (msg.payloadType === PT.ERROR_RES) {
-            p.reject(new Error(msg.payload?.errorCode || 'cTrader error'));
+            p.reject(new Error([msg.payload?.errorCode, msg.payload?.description].filter(Boolean).join(': ') || 'cTrader error'));
           } else {
             p.resolve(msg.payload);
           }
@@ -79,7 +81,7 @@ function fetchAccountsFromHost(
       } catch { /* ignore parse errors */ }
     });
 
-    ws.on('error', () => done([]));
+    ws.on('error', (e: any) => { errors.push(`${host}: socket ${e?.message || 'error'}`); done([]); });
     ws.on('close', () => done([]));
 
     ws.on('open', async () => {
@@ -114,11 +116,49 @@ function fetchAccountsFromHost(
         }));
 
         done(mapped);
-      } catch {
+      } catch (e: any) {
+        errors.push(`${host}: ${e?.message || 'request failed'}`);
         done([]);
       }
     });
   });
+}
+
+/**
+ * Fallback: Spotware Connect REST API lists the trading accounts an access
+ * token was granted, without needing an application-auth WebSocket session.
+ */
+async function fetchAccountsViaRest(accessToken: string, errors: string[]): Promise<any[]> {
+  try {
+    const r = await fetch(`https://api.spotware.com/connect/tradingaccounts?access_token=${encodeURIComponent(accessToken)}`);
+    const body: any = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      errors.push(`rest: HTTP ${r.status} ${body?.error?.description || body?.description || ''}`.trim());
+      return [];
+    }
+    const list: any[] = Array.isArray(body?.data) ? body.data : [];
+    return list.map((acc: any) => {
+      const scale = Math.pow(10, Number(acc.moneyDigits ?? 2));
+      const bal = acc.balance != null ? Number(acc.balance) / scale : undefined;
+      return {
+        ctidTraderAccountId: Number(acc.accountId),
+        login: String(acc.accountNumber ?? ''),
+        server: acc.brokerName || '',
+        isDemo: !acc.live,
+        currency: acc.depositCurrency || 'USD',
+        balance: bal,
+        equity: undefined as number | undefined,
+        profit: undefined as number | undefined,
+        margin: undefined as number | undefined,
+        freeMargin: undefined as number | undefined,
+        name: `${acc.brokerTitle || acc.brokerName || 'Account'} #${acc.accountNumber ?? acc.accountId}`,
+        depositAssetId: 0,
+      };
+    }).filter((a: any) => Number.isFinite(a.ctidTraderAccountId));
+  } catch (e: any) {
+    errors.push(`rest: ${e?.message || 'failed'}`);
+    return [];
+  }
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -151,11 +191,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const demoAccs = await fetchAccountsFromHost('demo.ctraderapi.com', accessToken, clientId, clientSecret);
-    const liveAccs = await fetchAccountsFromHost('live.ctraderapi.com', accessToken, clientId, clientSecret);
+    const errors: string[] = [];
+    const [demoAccs, liveAccs] = await Promise.all([
+      fetchAccountsFromHost('demo.ctraderapi.com', accessToken, clientId, clientSecret, errors),
+      fetchAccountsFromHost('live.ctraderapi.com', accessToken, clientId, clientSecret, errors),
+    ]);
 
     // Merge and deduplicate by ctidTraderAccountId (both endpoints return all accounts)
-    const merged = [...demoAccs, ...liveAccs];
+    let merged = [...demoAccs, ...liveAccs];
+    if (merged.length === 0) {
+      merged = await fetchAccountsViaRest(accessToken, errors);
+    }
     const seen = new Map<number, any>();
     for (const acc of merged) {
       if (!seen.has(acc.ctidTraderAccountId)) {
@@ -163,6 +209,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
     }
     const all = Array.from(seen.values());
+
+    if (all.length === 0 && errors.length > 0) {
+      console.error('cTrader accounts: none returned', errors);
+      res.status(502).json({ error: `cTrader returned no accounts (${errors.join('; ')})`, accounts: [] });
+      return;
+    }
 
     res.status(200).json({ accounts: all });
   } catch (err) {
