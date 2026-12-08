@@ -388,6 +388,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  // Public, secret-free diagnostic: does this deployment's cTrader app
+  // authenticate, and what does its (public) client id look like?
+  if (String(req.query.action || '').toLowerCase() === 'diag_app') {
+    const rawId = process.env.CTRADER_CLIENT_ID || '';
+    const out: any = {
+      clientIdPrefix: clientId.slice(0, 6),
+      clientIdLength: clientId.length,
+      rawIdHasWhitespace: rawId !== rawId.trim(),
+      viteIdMatches: (process.env.VITE_CTRADER_CLIENT_ID || '').trim() === clientId,
+      secretLength: clientSecret.length,
+      rawSecretHasWhitespace: (process.env.CTRADER_CLIENT_SECRET || '') !== (process.env.CTRADER_CLIENT_SECRET || '').trim(),
+    };
+    for (const h of ['demo.ctraderapi.com', 'live.ctraderapi.com']) {
+      try { const s = await openCtraderSession(h, clientId, clientSecret, 0, ''); s.close(); out[h] = 'app auth ok'; }
+      catch (e: any) { out[h] = String(e?.message || e); }
+    }
+    res.status(200).json(out);
+    return;
+  }
+
   const rawKey = extractRawApiKey(req.headers as Record<string, string | string[] | undefined>);
 
   // Candles is a read-only GET sub-route. Dispatch it before any body
@@ -596,6 +616,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       tokenRemintOk = true;
       return true;
     } catch (e: any) {
+      if (String(e?.message || '') === 'ctrader_refresh_in_progress') {
+        // Another request is renewing right now; wait and use its token.
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const after = await loadUserCtraderAccessToken({ supabaseUrl, serviceKey, clientId, clientSecret, userId: authenticatedUserId });
+            if (after && after.accessToken !== accessToken) { accessToken = after.accessToken; tokenRemintOk = true; return true; }
+          } catch { /* keep waiting */ }
+        }
+      }
       console.error('[trade] token re-mint failed', e?.message || e);
       tokenRemintError = String(e?.message || e);
       return false;
