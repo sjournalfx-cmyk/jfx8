@@ -261,12 +261,14 @@ async function loadUserCtraderAccessToken({
   clientId,
   clientSecret,
   userId,
+  forceMint = false,
 }: {
   supabaseUrl: string;
   serviceKey: string;
   clientId: string;
   clientSecret: string;
   userId: string;
+  forceMint?: boolean;
 }): Promise<{ accessToken: string; defaultAccountId: number | null; defaultIsDemo: boolean } | null> {
   const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
   type StoredToken = {
@@ -288,7 +290,7 @@ async function loadUserCtraderAccessToken({
   };
 
   let stored = await loadStoredToken();
-  if (cacheIsValid(stored)) {
+  if (!forceMint && cacheIsValid(stored)) {
     return {
       accessToken: String(stored!.access_token),
       defaultAccountId: stored!.default_account_id ? Number(stored!.default_account_id) : null,
@@ -303,7 +305,7 @@ async function loadUserCtraderAccessToken({
     // Read after acquiring the lease so a caller that waited behind another
     // rotation uses the replacement token rather than the stale one.
     stored = await loadStoredToken();
-    if (cacheIsValid(stored)) {
+    if (!forceMint && cacheIsValid(stored)) {
       return {
         accessToken: String(stored!.access_token),
         defaultAccountId: stored!.default_account_id ? Number(stored!.default_account_id) : null,
@@ -575,6 +577,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  // Self-heal: a cached access token can be revoked before its stored expiry
+  // (another surface minted a new one). On "invalid access token" mint a
+  // fresh one from the stored refresh token once and retry.
+  let tokenReminted = false;
+  const isInvalidTokenError = (e: any) => /invalid access token|CH_ACCESS_TOKEN_INVALID|ACCESS_TOKEN/i.test(String(e?.message || e || ''));
+  const remintUserToken = async (): Promise<boolean> => {
+    if (tokenReminted || !authenticatedUserId || !supabaseUrl || !serviceKey) return false;
+    tokenReminted = true;
+    try {
+      const fresh = await loadUserCtraderAccessToken({ supabaseUrl, serviceKey, clientId, clientSecret, userId: authenticatedUserId, forceMint: true });
+      if (!fresh) return false;
+      accessToken = fresh.accessToken;
+      return true;
+    } catch (e: any) {
+      console.error('[trade] token re-mint failed', e?.message || e);
+      return false;
+    }
+  };
+
   const requestedAccountId = Number(body.ctidTraderAccountId || req.query.ctidTraderAccountId || defaultAccountId) || null;
   // NB: parseIsDemo handles string "false" correctly (Boolean("false") === true bug fix).
   const isDemo = parseIsDemo(body.isDemo !== undefined ? body.isDemo : req.query.isDemo, defaultIsDemo);
@@ -716,8 +737,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let accounts: Array<any> = [];
     let accountsProbeError: string | null = null;
     try {
-      const probe = await openCtraderSession(host, clientId, clientSecret, 0, accessToken);
-      const accListRes = await probe.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
+      let probe: WsSession;
+      try {
+        probe = await openCtraderSession(host, clientId, clientSecret, 0, accessToken);
+      } catch (e: any) {
+        if (isInvalidTokenError(e) && await remintUserToken()) {
+          probe = await openCtraderSession(host, clientId, clientSecret, 0, accessToken);
+        } else throw e;
+      }
+      let accListRes: any;
+      try {
+        accListRes = await probe.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
+      } catch (e: any) {
+        if (isInvalidTokenError(e) && await remintUserToken()) {
+          accListRes = await probe.send(PT.GET_ACCOUNTS_BY_TOKEN_REQ, { accessToken });
+        } else { probe.close(); throw e; }
+      }
       probe.close();
       accounts = (accListRes.ctidTraderAccount || []) as Array<{ ctidTraderAccountId: number; isLive?: boolean; [k: string]: any }>;
       if (accounts.length === 0 && !accountId) {
@@ -836,7 +871,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return;
     }
 
-    session = await openCtraderSession(host, clientId, clientSecret, accountId, accessToken);
+    try {
+      session = await openCtraderSession(host, clientId, clientSecret, accountId, accessToken);
+    } catch (e: any) {
+      if (isInvalidTokenError(e) && await remintUserToken()) {
+        session = await openCtraderSession(host, clientId, clientSecret, accountId, accessToken);
+      } else throw e;
+    }
 
     // -------------------------------------------------------------------------
     // ACCOUNT SUMMARY — live balance / equity / margin (scope: account:read).
