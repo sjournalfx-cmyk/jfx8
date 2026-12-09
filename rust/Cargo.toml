@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ff_calendar", "crates/bar_replay", "crates/jfx_api"]
+members = ["crates/ff_calendar", "crates/bar_replay", "crates/jfx_api", "crates/vps_manager"]
 resolver = "2"
 
 [workspace.package]
