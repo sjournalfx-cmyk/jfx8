@@ -1,0 +1,55 @@
+name: OpenCode Rust migration
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: Task for OpenCode
+        required: true
+        default: "Reply with just the word OK. Do not edit files."
+      model:
+        description: OpenCode model
+        required: true
+        default: opencode/deepseek-v4.1-flash-free
+permissions:
+  contents: write
+concurrency: opencode-rust
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: rust-migration
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install OpenCode + migrate-to-rust skill
+        run: |
+          npm i -g opencode-ai@latest
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/google/skills /tmp/gs
+          git -C /tmp/gs sparse-checkout set skills/developers/migrate-to-rust
+          mkdir -p ~/.config/opencode/skills
+          cp -r /tmp/gs/skills/developers/migrate-to-rust ~/.config/opencode/skills/
+          echo '{"$schema":"https://opencode.ai/config.json","permission":{"edit":"allow","bash":"allow","webfetch":"allow","external_directory":"allow"}}' > ~/.config/opencode/opencode.json
+      - name: Run OpenCode
+        env:
+          PROMPT: ${{ inputs.prompt }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          opencode run --print-logs -m "$MODEL" "$PROMPT" 2>&1 | tee /tmp/oc.log
+          if grep -q "Free usage limit reached" /tmp/oc.log; then echo "::error::Free model limit reached"; exit 1; fi
+      - name: Commit results to rust-migration
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git -c user.name="opencode-bot" -c user.email="228001403+sjournalfx-cmyk@users.noreply.github.com" commit -m "OpenCode: ${{ inputs.model }} run"
+          git push origin rust-migration
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencode-log
+          path: /tmp/oc.log
