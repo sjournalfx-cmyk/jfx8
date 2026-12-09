@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Forex Factory Calendar</title>
+  <link rel="alternate" type="application/json" href="/events/ff_calendar_thisweek.json">
+  <a href="/events/ff_calendar_thisweek.csv">CSV export</a>
+</head>
+<body>
+  <table class="calendar__table">
+    <thead>
+      <tr><th>Time</th><th>Currency</th><th>Impact</th><th>Event</th><th>Actual</th><th>Forecast</th><th>Previous</th></tr>
+    </thead>
+    <tbody>
+      <tr class="calendar__row calendar__row--day-breaker">
+        <td class="calendar__cell calendar__date">Mon Dec 23</td>
+      </tr>
+      <tr class="calendar__row" data-day-dateline="1734912000">
+        <td class="calendar__cell calendar__time">8:30am</td>
+        <td class="calendar__cell calendar__currency">USD</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-red"></span></td>
+        <td class="calendar__cell calendar__event"><a href="/calendar?day=dec23.2024">Core Durable Goods Orders</a></td>
+        <td class="calendar__cell calendar__actual">0.4%</td>
+        <td class="calendar__cell calendar__forecast">0.2%</td>
+        <td class="calendar__cell calendar__previous">0.1%</td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__time"></td>
+        <td class="calendar__cell calendar__currency">EUR</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-ora"></span></td>
+        <td class="calendar__cell calendar__event"><a href="calendar?day=dec23.2024#french">French Flash Services PMI</a></td>
+        <td class="calendar__cell calendar__actual">51.2</td>
+        <td class="calendar__cell calendar__forecast">50.8</td>
+        <td class="calendar__cell calendar__previous">50.5</td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__time">10:00am</td>
+        <td class="calendar__cell calendar__currency">CAD</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-yel"></span></td>
+        <td class="calendar__cell calendar__event">BOC Business Outlook Survey</td>
+        <td class="calendar__cell calendar__actual"></td>
+        <td class="calendar__cell calendar__forecast"></td>
+        <td class="calendar__cell calendar__previous"></td>
+      </tr>
+      <tr class="calendar__row calendar__row--day-breaker" data-day-dateline="1734998400">
+        <td class="calendar__cell calendar__date">Tue Dec 24</td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__time">2:00am</td>
+        <td class="calendar__cell calendar__currency">GBP</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-gra"></span></td>
+        <td class="calendar__cell calendar__event">BOE Governor Bailey Speaks</td>
+        <td class="calendar__cell calendar__actual"></td>
+        <td class="calendar__cell calendar__forecast"></td>
+        <td class="calendar__cell calendar__previous"></td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__time">9:00am</td>
+        <td class="calendar__cell calendar__currency">USD</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-red" title="High Impact Expected"></span></td>
+        <td class="calendar__cell calendar__event">Consumer Confidence</td>
+        <td class="calendar__cell calendar__actual"></td>
+        <td class="calendar__cell calendar__forecast">113.0</td>
+        <td class="calendar__cell calendar__previous">111.7</td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__actual">orphan value</td>
+      </tr>
+      <tr class="calendar__row">
+        <td class="calendar__cell calendar__time"></td>
+        <td class="calendar__cell calendar__currency">AUD</td>
+        <td class="calendar__cell calendar__impact"><span class="icon icon--ff-impact-ora"></span></td>
+        <td class="calendar__cell calendar__event">RBA Meeting Minutes</td>
+        <td class="calendar__cell calendar__actual"></td>
+        <td class="calendar__cell calendar__forecast"></td>
+        <td class="calendar__cell calendar__previous"></td>
+      </tr>
+    </tbody>
+  </table>
+</body>
+</html>

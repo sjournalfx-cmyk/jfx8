@@ -1,0 +1,26 @@
+[package]
+name = "bar_replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe Rust port of the JournalFX deterministic bar-replay engine."
+
+[lib]
+name = "bar_replay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bar_replay"
+path = "src/bin/bar_replay.rs"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
