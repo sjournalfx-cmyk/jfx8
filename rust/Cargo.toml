@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ff_calendar", "crates/bar_replay", "crates/jfx_api", "crates/vps_manager"]
+members = ["crates/ff_calendar", "crates/bar_replay", "crates/jfx_api", "crates/vps_manager", "crates/jfx_stats"]
 resolver = "2"
 
 [workspace.package]
@@ -27,6 +27,7 @@ sha2 = "0.10"
 hex = "0.4"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+wasm-bindgen = "0.2"
 
 [profile.release]
 opt-level = 3
