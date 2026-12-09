@@ -1,6 +1,3 @@
-# Rust build artifacts (root Vercel bridge package; rust/.gitignore covers rust/target)
-target/
-
 # Logs
 logs
 *.log

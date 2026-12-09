@@ -1,4 +1,0 @@
-# Rust build artifacts (root bridge package + rust/ workspace).
-# The Vercel Rust builder compiles from source; never upload target/.
-target/
-rust/target/

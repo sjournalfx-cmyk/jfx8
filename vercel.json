@@ -2,30 +2,16 @@
   "buildCommand": "vite build",
   "installCommand": "npm install",
   "rewrites": [
-    { "source": "/api/candles/harvest", "destination": "/api/rs/candles/harvest" },
-    { "source": "/api/candles", "destination": "/api/rs/candles" },
-    { "source": "/api/ctrader/candles", "destination": "/api/rs/ctrader/trade?action=candles" },
-    { "source": "/api/ctrader/exchange", "destination": "/api/rs/ctrader/exchange" },
-    { "source": "/api/ctrader/refresh", "destination": "/api/rs/ctrader/refresh" },
-    { "source": "/api/ctrader/accounts", "destination": "/api/rs/ctrader/accounts" },
-    { "source": "/api/ctrader/trade", "destination": "/api/rs/ctrader/trade" },
-    { "source": "/api/ctrader/logout", "destination": "/api/rs/ctrader/logout" },
-    { "source": "/api/ctrader/callback", "destination": "/api/rs/ctrader/callback" },
-    { "source": "/api/economic-calendar", "destination": "/api/rs/economic-calendar" },
-    { "source": "/api/finnhub", "destination": "/api/rs/finnhub" },
-    { "source": "/api/finnhub/:route*", "destination": "/api/rs/finnhub/:route*" },
-    { "source": "/api/fmp", "destination": "/api/rs/fmp" },
-    { "source": "/api/fmp/:route*", "destination": "/api/rs/fmp/:route*" },
-    { "source": "/api/nvidia", "destination": "/api/rs/nvidia" },
-    { "source": "/api/transcribe", "destination": "/api/rs/transcribe" },
+    { "source": "/api/ctrader/candles", "destination": "/api/ctrader/trade?action=candles" },
     { "source": "/privacy", "destination": "/privacy.html" },
     { "source": "/terms", "destination": "/terms.html" },
     { "source": "/features", "destination": "/features.html" },
-    { "source": "/auth/callback", "destination": "/index.html" }
+    { "source": "/auth/callback", "destination": "/index.html" },
+    { "source": "/api/ctrader/candles", "destination": "/api/ctrader/trade?action=candles" }
   ],
   "functions": {
-    "api/rs/[...path].rs": {
-      "maxDuration": 60
+    "api/**/*.ts": {
+      "includeFiles": "node_modules/ws/**"
     }
   },
   "headers": [

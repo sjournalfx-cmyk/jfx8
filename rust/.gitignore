@@ -1,4 +1,0 @@
-/target/
-**/*.profraw
-**/*.profdata
-crates/jfx_stats/pkg/
