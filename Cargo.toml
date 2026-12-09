@@ -2,7 +2,7 @@
 #
 # The official Vercel Rust builder looks for a Cargo manifest reachable
 # from the function entrypoint (`cargo locate-project` from
-# `api/rs/[...path].rs` walks up to this file) and a `[[bin]]` whose
+# `api/rs.rs` walks up to this file) and a `[[bin]]` whose
 # `path` is the entrypoint. This package is intentionally thin: all
 # business logic lives in `rust/crates/jfx_api` (the `rust/` workspace
 # is unchanged and keeps its own manifest/lockfile for local/VPS use).
@@ -27,7 +27,7 @@ vercel_runtime = { version = "2.4", features = ["axum"] }
 
 [[bin]]
 name = "rs"
-path = "api/rs/[...path].rs"
+path = "api/rs.rs"
 
 # Trimmed vs. the rust/ workspace profile (fat LTO, codegen-units = 1):
 # the Vercel build must stay well inside builder time limits.

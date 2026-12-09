@@ -146,8 +146,9 @@ pub fn app_with_broker(
         .with_state(state)
 }
 
-/// Engine probe: `GET /api/health` (public path `GET /api/rs/health` on
-/// Vercel, where the catch-all Rust function owns `/api/rs/*`).
+/// Engine probe: `GET /api/health` (rewritten by `vercel.json` to the
+/// single-segment Rust function as `/api/rs?__p=/api/health`, which
+/// `api/rs.rs` rebuilds back to `/api/health` before routing).
 async fn health() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "engine": "rust",
