@@ -4,6 +4,7 @@
 //! Exposes the same routes, methods, status codes, headers and JSON shapes
 //! as the Vercel functions under `api/` (see `migration/phase2a-blueprint.md`):
 //!
+//! * `GET /api/health` — engine/version probe (Vercel Rust preview check)
 //! * `GET /api/candles` — shared store read
 //! * `GET|POST /api/candles/harvest` — cron trigger (broker tick is Phase 2b)
 //! * `GET /api/economic-calendar` — ForexFactory CDN proxy with cache
@@ -96,6 +97,7 @@ pub fn app_with_broker(
 ) -> Router {
     let state = AppState::with_broker(config, upstream, broker);
     Router::new()
+        .route("/api/health", get(health))
         .route("/api/candles", get(handlers::candles::get_candles))
         .route(
             "/api/candles/harvest",
@@ -134,4 +136,13 @@ pub fn app_with_broker(
         )
         .route("/api/ctrader/trade", any(handlers::ctrader_trade::trade))
         .with_state(state)
+}
+
+/// Engine probe: `GET /api/health` (public path `GET /api/rs/health` on
+/// Vercel, where the catch-all Rust function owns `/api/rs/*`).
+async fn health() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "engine": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }

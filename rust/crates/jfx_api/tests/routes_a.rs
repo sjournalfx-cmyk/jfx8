@@ -349,3 +349,24 @@ async fn nvidia_zen_mode_remaps_free_models() {
     let body = body_json(resp).await;
     assert_eq!(body["via"], "nvidia");
 }
+
+#[tokio::test]
+async fn health_reports_rust_engine() {
+    let resp = app_with(MockConfig::default())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["engine"], "rust");
+    assert!(
+        body["version"].is_string(),
+        "version must be a string: {body}"
+    );
+}
