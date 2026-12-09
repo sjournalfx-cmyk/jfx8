@@ -24,9 +24,6 @@
     { "source": "/auth/callback", "destination": "/index.html" }
   ],
   "functions": {
-    "api/**/*.ts": {
-      "includeFiles": "node_modules/ws/**"
-    },
     "api/rs/[...path].rs": {
       "maxDuration": 60
     }
