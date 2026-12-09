@@ -4,8 +4,10 @@
 //! One serverless function owns every `/api/rs/*` request. `vercel.json`
 //! rewrites the public paths the app already calls (`/api/candles`,
 //! `/api/ctrader/*`, `/api/finnhub/*`, …) onto this function, preserving
-//! the suffix (`/api/candles` → `/api/rs/candles`), so the frontend and
-//! the TypeScript fallback under `api/**.ts` need no change.
+//! the suffix (`/api/candles` → `/api/rs/candles`), so the frontend
+//! needs no change. The TS entry files those rewrites replaced were
+//! deleted on this branch (see `rust/VERCEL.md`); `api/_lib/*` stays
+//! for the Vite dev middleware and tests.
 //!
 //! All routing/business logic is reused verbatim from `jfx_api::app`;
 //! this file only (1) builds the router from environment config (same

@@ -58,20 +58,35 @@ Rewritten in `vercel.json` (public paths unchanged for the frontend):
 | `/api/ctrader/candles` | legacy semantics kept: → `trade?action=candles` → `agent_candles` |
 | `/api/ctrader/exchange`, `/refresh`, `/accounts`, `/trade`, `/logout` | cTrader handlers (incl. SSE spot stream) |
 | `GET /api/economic-calendar` | calendar proxy |
-| `GET /api/finnhub/:route`, `GET /api/fmp/:route` | single-segment proxies |
+| `GET /api/finnhub/:route*`, `GET /api/fmp/:route*` | proxies (bare `/api/finnhub` / `/api/fmp` keep the TS `[[route]]` `Unknown … route: undefined` 404 after auth; multi-segment slugs keep the first segment, like TS `getSingle`) |
+| `/api/ctrader/callback` | OAuth redirect → SPA root, or native deep link for `jfx-native*` state |
 | `POST /api/nvidia`, `POST /api/transcribe` | AI/Whisper proxies |
 | `GET /api/rs/health` | `{"engine":"rust","version":"<jfx_api version>"}` probe |
 
-Deliberately **not** rewritten (TypeScript still serves them):
+No routes remain on TypeScript. `/api/keys` does not exist as a public
+route (API keys are an internal `_lib` concept used by authenticated
+handlers).
 
-* `/api/ctrader/callback` — OAuth redirect handler; no Rust route.
-* Bare `/api/finnhub` and `/api/fmp` (no slug) — Rust proxies are
-  single-segment (`{route}`), matching every slug the app calls.
-* `/api/keys` does not exist as a public route (API keys are an
-  internal `_lib` concept used by authenticated handlers).
+## Serverless function count (Hobby limit: 12)
 
-All TS files under `api/**` are untouched and remain the fallback.
-Vite build, headers, and CSP in `vercel.json` are unchanged.
+The Rust catch-all is the **only** serverless function on this branch:
+**1 total** (`api/rs/[...path].rs`). The twelve TS entry files the
+rewrites replaced were deleted here — they live on in git history and
+on `main` as the rollback copy:
+
+`api/candles/index.ts`, `api/candles/harvest.ts`,
+`api/ctrader/accounts.ts`, `api/ctrader/callback.ts`,
+`api/ctrader/exchange.ts`, `api/ctrader/refresh.ts`,
+`api/ctrader/trade.ts`, `api/economic-calendar.ts`,
+`api/finnhub/[[route]].ts`, `api/fmp/[[route]].ts`, `api/nvidia.ts`,
+`api/transcribe.ts`.
+
+`api/_lib/*` is kept: the Vite dev middleware
+(`vite.config.mjs` imports `harvesterNet.mjs` / `harvestCore.js`) and
+several vitest files import it directly, and `_lib` files are not
+counted as functions. Vite build, headers, and CSP in `vercel.json`
+are unchanged. The Vercel cron `/api/candles/harvest` (`0 3 * * *`)
+still resolves — via its rewrite — to the Rust function.
 
 ## Configuration
 
@@ -91,16 +106,25 @@ read once per cold start; nothing is hardcoded or committed.
   (`text/event-stream`); the spots stream needs the 60 s
   `maxDuration` — if the plan rejects it at deploy time, lower it and
   re-check long-running harvest/transcribe calls.
-* First preview deploy is the first real test of the builder path
+* A preview deploy is the first real test of the builder path
   (root manifest discovery + path dependency). Local verification
   covered: release build of the exact `[[bin]]`, router unit tests,
   and HTTP smoke tests against the binary (health, 400/401/503/404
-  shapes) under both URI forms.
+  shapes) under both URI forms. (The first previews of `64d348e`
+  failed before building: 13 functions exceeded the Hobby limit of
+  12 — fixed by deleting the replaced TS entries, above.)
 
 ## Roll back to TypeScript
 
-Delete the `/api/rs/...` rewrite entries (and the
-`api/rs/[...path].rs` entry under `functions`) from `vercel.json`.
-The untouched TS functions under `api/**` take over immediately; no
-other change is needed. Optionally also remove `api/rs/`,
-root `Cargo.toml`/`Cargo.lock`, and `.vercelignore`.
+1. Restore the deleted TS entry files from `main` (see list above),
+   e.g. `git checkout main -- api/candles api/ctrader api/economic-calendar.ts api/finnhub api/fmp api/nvidia.ts api/transcribe.ts`.
+2. Delete the `/api/rs/...` rewrite entries (and the
+   `api/rs/[...path].rs` entry under `functions`) from `vercel.json`.
+   The restored TS functions take over immediately.
+3. Restore `test/ctraderProxyAllowlist.test.ts`'s import of
+   `../api/ctrader/trade` (it now reads the Rust tables from
+   `rust/crates/jfx_api/src/ctrader_pt.rs` / `ctrader.rs`).
+
+Optionally also remove `api/rs/`, root `Cargo.toml`/`Cargo.lock`,
+and `.vercelignore`. `api/_lib/*` is needed by the TS functions and
+stays either way.

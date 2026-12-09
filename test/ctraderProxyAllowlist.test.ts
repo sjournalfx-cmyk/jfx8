@@ -10,8 +10,32 @@ vi.mock('../lib/supabase', () => ({
   },
 }));
 
-import { BROWSER_PROXY_PAYLOAD_TYPES, PT as SERVER_PT } from '../api/ctrader/trade';
 import { PT as CLIENT_PT } from '../services/ctraderService';
+
+// The TS server handler (`api/ctrader/trade.ts`) was deleted on the
+// rust-migration branch in favour of the Rust port; read the server
+// payload-type table + proxy allowlist from the Rust sources instead
+// (`ctrader_pt::pt::*` constants, `BROWSER_PROXY_PAYLOAD_TYPES`).
+const SERVER_PT: Record<string, number> = Object.fromEntries(
+  [
+    ...readFileSync(
+      resolve(process.cwd(), 'rust/crates/jfx_api/src/ctrader_pt.rs'),
+      'utf8',
+    ).matchAll(/pub const (\w+): i64 = (\d+);/g),
+  ].map(match => [match[1], Number(match[2])]),
+);
+
+const allowlistSource = readFileSync(
+  resolve(process.cwd(), 'rust/crates/jfx_api/src/ctrader.rs'),
+  'utf8',
+);
+const allowlistStart = allowlistSource.indexOf('pub const BROWSER_PROXY_PAYLOAD_TYPES');
+const allowlistEnd = allowlistSource.indexOf('];', allowlistStart);
+const BROWSER_PROXY_PAYLOAD_TYPES = new Set(
+  [...allowlistSource.slice(allowlistStart, allowlistEnd).matchAll(/pt::(\w+)/g)].map(
+    match => SERVER_PT[match[1]],
+  ),
+);
 
 // Official ProtoOA payload ids from OpenApiModelMessages.proto.
 const READ_ONLY_PROXY_IDS: Record<string, number> = {

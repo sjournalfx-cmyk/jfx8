@@ -306,3 +306,57 @@ async fn accounts_creds_missing_is_503() {
         json!(["CTRADER_CLIENT_SECRET"])
     );
 }
+
+// ---------------------------------------------------------------- callback
+
+#[tokio::test]
+async fn callback_redirects_to_spa_or_native_deep_link() {
+    let (app, _, _) = make_app(MockConfig::default(), MockBrokerConfig::default());
+
+    async fn location(app: axum::Router, uri: &str) -> (StatusCode, String) {
+        let resp = app
+            .oneshot(request(Method::GET, uri, &[], None))
+            .await
+            .unwrap();
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        (resp.status(), location)
+    }
+
+    // Web: code (+ state when present) forwarded to the SPA root, no auth.
+    assert_eq!(
+        location(app.clone(), "/api/ctrader/callback?code=abc&state=xyz").await,
+        (StatusCode::FOUND, "/?code=abc&state=xyz".to_string())
+    );
+    assert_eq!(
+        location(app.clone(), "/api/ctrader/callback?code=abc").await,
+        (StatusCode::FOUND, "/?code=abc".to_string())
+    );
+    assert_eq!(
+        location(app.clone(), "/api/ctrader/callback").await,
+        (StatusCode::FOUND, "/".to_string())
+    );
+
+    // Native: `jfx-native*` state deep-links into the Capacitor shell.
+    assert_eq!(
+        location(
+            app.clone(),
+            "/api/ctrader/callback?code=abc&state=jfx-native-123"
+        )
+        .await,
+        (
+            StatusCode::FOUND,
+            "site.jfxjournal.app://ctrader?code=abc&state=jfx-native-123".to_string()
+        )
+    );
+
+    // Values are percent-decoded then re-encoded (encodeURIComponent parity).
+    assert_eq!(
+        location(app, "/api/ctrader/callback?code=a%2Fb%20c").await,
+        (StatusCode::FOUND, "/?code=a%2Fb%20c".to_string())
+    );
+}

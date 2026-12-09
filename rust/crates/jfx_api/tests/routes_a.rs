@@ -214,10 +214,47 @@ async fn finnhub_auth_rate_limit_unknown_and_symbol_gates() {
         .unwrap();
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     let no_symbol = app
+        .clone()
         .oneshot(auth_request(Method::GET, "/api/finnhub/company-news", None))
         .await
         .unwrap();
     assert_eq!(no_symbol.status(), StatusCode::BAD_REQUEST);
+
+    // Bare path (TS `[[route]]` with no slug) → 404 `undefined` after
+    // auth; without auth → 401 (gates run before the route lookup).
+    let bare = app
+        .clone()
+        .oneshot(auth_request(Method::GET, "/api/finnhub", None))
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(bare).await["error"],
+        "Unknown Finnhub route: undefined"
+    );
+    let bare_no_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/finnhub")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bare_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Multi-segment slug: first segment wins (TS `getSingle`).
+    let multi = app
+        .oneshot(auth_request(
+            Method::GET,
+            "/api/finnhub/market-news/extra?category=general",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(multi.status(), StatusCode::OK);
 
     // Happy path.
     let ok = app_with(MockConfig::default())
@@ -262,6 +299,28 @@ async fn fmp_auth_and_happy_path() {
         .await
         .unwrap();
     assert_eq!(no_symbol.status(), StatusCode::BAD_REQUEST);
+
+    // Bare path (TS `[[route]]` with no slug) → 404 `undefined` after auth.
+    let bare = app_with(MockConfig::default())
+        .oneshot(auth_request(Method::GET, "/api/fmp", None))
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(bare).await["error"],
+        "Unknown FMP route: undefined"
+    );
+
+    // Multi-segment slug: first segment wins (TS `getSingle`).
+    let multi = app_with(MockConfig::default())
+        .oneshot(auth_request(
+            Method::GET,
+            "/api/fmp/quote/extra?symbol=AAPL",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(multi.status(), StatusCode::OK);
 }
 
 #[tokio::test]

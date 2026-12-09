@@ -9,6 +9,8 @@
 //! * `GET|POST /api/candles/harvest` — cron trigger (broker tick is Phase 2b)
 //! * `GET /api/economic-calendar` — ForexFactory CDN proxy with cache
 //! * `GET /api/finnhub/{route}` / `GET /api/fmp/{route}` — authenticated proxies
+//!   (bare `/api/finnhub` / `/api/fmp` keep the TS `[[route]]` 404 shape)
+//! * `/api/ctrader/callback` — OAuth redirect → SPA root / native deep link
 //! * `POST /api/nvidia` (+ `{zen:true}` Zen mode) — authenticated AI proxy
 //! * `POST /api/transcribe` — authenticated Whisper proxy
 //! * `GET /api/ctrader/candles` — agent live candles (broker WS is Phase 2b)
@@ -107,11 +109,13 @@ pub fn app_with_broker(
             "/api/economic-calendar",
             get(handlers::calendar::economic_calendar),
         )
+        .route("/api/finnhub", get(handlers::finnhub::finnhub_proxy_bare))
         .route(
-            "/api/finnhub/{route}",
+            "/api/finnhub/{*route}",
             get(handlers::finnhub::finnhub_proxy),
         )
-        .route("/api/fmp/{route}", get(handlers::fmp::fmp_proxy))
+        .route("/api/fmp", get(handlers::fmp::fmp_proxy_bare))
+        .route("/api/fmp/{*route}", get(handlers::fmp::fmp_proxy))
         .route("/api/nvidia", post(handlers::nvidia::nvidia_proxy))
         .route(
             "/api/transcribe",
@@ -135,6 +139,10 @@ pub fn app_with_broker(
             any(handlers::ctrader_accounts::accounts),
         )
         .route("/api/ctrader/trade", any(handlers::ctrader_trade::trade))
+        .route(
+            "/api/ctrader/callback",
+            any(handlers::ctrader_callback::ctrader_callback),
+        )
         .with_state(state)
 }
 

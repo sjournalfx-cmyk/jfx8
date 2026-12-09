@@ -60,10 +60,25 @@ pub async fn finnhub_proxy(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    finish(&state, &route, &headers, &uri).await
+}
+
+/// Bare `/api/finnhub` (no slug): the TS `[[route]]` handler saw an
+/// `undefined` suffix and answered `Unknown Finnhub route: undefined`
+/// (after the same auth/rate-limit/key gates).
+pub async fn finnhub_proxy_bare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    finish(&state, "undefined", &headers, &uri).await
+}
+
+async fn finish(state: &AppState, route: &str, headers: &HeaderMap, uri: &Uri) -> Response {
     let raw_query = uri.query().unwrap_or_default().to_string();
     let query = parse_query(&raw_query);
-    let mut resp = handle(&state, &route, &headers, &query).await;
-    apply_cors(&headers, &mut resp);
+    let mut resp = handle(state, route, headers, &query).await;
+    apply_cors(headers, &mut resp);
     resp.headers_mut().insert(
         "Access-Control-Allow-Methods",
         "GET, OPTIONS".parse().expect("static header value"),
@@ -83,6 +98,9 @@ async fn handle(
     headers: &HeaderMap,
     query: &[(String, String)],
 ) -> Response {
+    // Wildcard route: TS `getSingle(req.query.route)` kept only the
+    // first segment of a multi-segment slug.
+    let route = route.split('/').next().unwrap_or(route);
     let auth = require_user(&*state.upstream, &state.config, headers).await;
     if !auth.ok {
         return error_response(auth.status, auth.error.as_deref().unwrap_or("Unauthorized"));

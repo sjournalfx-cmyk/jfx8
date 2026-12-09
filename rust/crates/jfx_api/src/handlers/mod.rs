@@ -5,6 +5,7 @@ pub mod agent_helpers;
 pub mod calendar;
 pub mod candles;
 pub mod ctrader_accounts;
+pub mod ctrader_callback;
 pub mod ctrader_exchange;
 pub mod ctrader_refresh;
 pub mod ctrader_trade;
@@ -137,7 +138,7 @@ pub fn proxy_query(query: &[(String, String)], key_name: &str, api_key: &str) ->
     out
 }
 
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
