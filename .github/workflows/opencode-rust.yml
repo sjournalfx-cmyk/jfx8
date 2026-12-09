@@ -52,7 +52,7 @@ jobs:
           tail -f /tmp/oc.log &
           TAILPID=$!
           while kill -0 $OCPID 2>/dev/null; do
-            if grep -qE "Free usage limit reached|rate limit|429 Too Many|ProviderModelNotFoundError" /tmp/oc.log; then
+            if grep -qE "Free usage limit reached|ProviderModelNotFoundError" /tmp/oc.log; then
               echo "::error::Model limit hit, stopping early"; pkill -f "opencode run" || true; kill $TAILPID || true; exit 1
             fi
             sleep 15
