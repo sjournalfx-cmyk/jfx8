@@ -2,7 +2,7 @@ name: OpenCode Rust migration
 on:
   push:
     branches: [rust-migration]
-    paths: [migration/TASK.md]
+    paths: [migration/TASK.md, migration/MODEL, migration/VARIANT]
   workflow_dispatch:
     inputs:
       prompt:
@@ -43,8 +43,9 @@ jobs:
         run: |
           PROMPT="${IN_PROMPT:-$(cat migration/TASK.md)}"
           MODEL="${IN_MODEL:-$(cat migration/MODEL 2>/dev/null || echo opencode/deepseek-v4.1-flash-free)}"
-          echo "Model: $MODEL"
-          opencode run --print-logs -m "$MODEL" "$PROMPT" 2>&1 | tee /tmp/oc.log
+          VARIANT="$(cat migration/VARIANT 2>/dev/null || echo high)"
+          echo "Model: $MODEL  Variant: $VARIANT"
+          opencode run --print-logs -m "$MODEL" --variant "$VARIANT" "$PROMPT" 2>&1 | tee /tmp/oc.log
           if grep -q "Free usage limit reached" /tmp/oc.log; then echo "::error::Free model limit reached"; exit 1; fi
       - name: Commit results to rust-migration
         run: |
