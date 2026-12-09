@@ -12,6 +12,12 @@
 //! * `POST /api/transcribe` — authenticated Whisper proxy
 //! * `GET /api/ctrader/candles` — agent live candles (broker WS is Phase 2b)
 //! * `POST /api/ctrader/logout` — cookie expiry + token-row delete
+//! * `GET /api/ctrader/exchange` — OAuth code → token pair (Phase 2b)
+//! * `POST /api/ctrader/refresh` — lease-guarded token refresh (Phase 2b)
+//! * `GET /api/ctrader/accounts` — granted accounts list (Phase 2b)
+//! * `/api/ctrader/trade` — broker actions: open/close/modify/cancel,
+//!   positions, account summary, spots stream, proxy (Phase 2b, behind
+//!   the [`ctrader_broker::CtraderBroker`] trait; mocks in tests)
 //!
 //! All network access goes through the [`upstream::Upstream`] trait; tests
 //! inject [`mock::MockUpstream`]. Configuration comes only from environment
@@ -39,27 +45,56 @@ pub mod apikeys_symbols;
 pub mod auth;
 pub mod config;
 pub mod cors;
+pub mod ctrader;
+pub mod ctrader_account_map;
+pub mod ctrader_broker;
+pub mod ctrader_harvester;
+pub mod ctrader_pt;
+pub mod ctrader_store;
+pub mod ctrader_store_persist;
+pub mod ctrader_token;
+pub mod ctrader_ws;
 pub mod error;
 pub mod handlers;
 pub mod harvest;
 pub mod jfxkey;
 pub mod mock;
+pub mod mock_broker;
+pub mod mock_config;
 pub mod ratelimit;
 pub mod reqwest_upstream;
 pub mod state;
+pub mod trading_locks;
+pub mod trading_locks_eval;
+pub mod trading_locks_portfolio;
 pub mod upstream;
 
 pub use config::Config;
+pub use ctrader_broker::{BrokerSession, CtraderBroker, ReqwestCtraderBroker, SharedCtraderBroker};
 pub use reqwest_upstream::ReqwestUpstream;
 pub use state::AppState;
 pub use upstream::SharedUpstream;
 
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 
 /// Build the application router from config + an upstream implementation.
 pub fn app(config: Config, upstream: SharedUpstream) -> Router {
-    let state = AppState::new(config, upstream);
+    app_with_broker(
+        config,
+        upstream,
+        std::sync::Arc::new(ReqwestCtraderBroker::new()),
+    )
+}
+
+/// Build the router with an explicit cTrader broker (tests inject a mock —
+/// broker calls must never touch a real account in tests).
+pub fn app_with_broker(
+    config: Config,
+    upstream: SharedUpstream,
+    broker: SharedCtraderBroker,
+) -> Router {
+    let state = AppState::with_broker(config, upstream, broker);
     Router::new()
         .route("/api/candles", get(handlers::candles::get_candles))
         .route(
@@ -85,5 +120,18 @@ pub fn app(config: Config, upstream: SharedUpstream) -> Router {
             get(handlers::agent_candles::agent_candles),
         )
         .route("/api/ctrader/logout", post(handlers::logout::logout))
+        .route(
+            "/api/ctrader/exchange",
+            any(handlers::ctrader_exchange::exchange),
+        )
+        .route(
+            "/api/ctrader/refresh",
+            any(handlers::ctrader_refresh::refresh),
+        )
+        .route(
+            "/api/ctrader/accounts",
+            any(handlers::ctrader_accounts::accounts),
+        )
+        .route("/api/ctrader/trade", any(handlers::ctrader_trade::trade))
         .with_state(state)
 }

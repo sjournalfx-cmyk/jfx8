@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::apikeys::ApiKeyRow;
 use crate::harvest::Bar;
@@ -13,105 +13,7 @@ use crate::upstream::{
     UpstreamResponse,
 };
 
-/// Configurable behaviour knobs for [`MockUpstream`].
-#[derive(Debug, Clone)]
-pub struct MockConfig {
-    /// User id returned by `supabase_get_user` (`Err` when `None`).
-    pub auth_user: Option<String>,
-    /// RPC rate-limit result (`None` → transport error → degraded local).
-    pub rpc_rate_limit: Option<RpcRateLimit>,
-    /// API-key row returned by lookup.
-    pub api_key_row: Option<ApiKeyRow>,
-    /// API-key RPC outcome (`Err(())` → 503).
-    pub api_key_rpc: Result<bool, ()>,
-    /// Shared candle series row.
-    pub candle_series: Option<Value>,
-    /// FF calendar raw items.
-    pub ff_items: Vec<Value>,
-    /// Proxy response for GET proxies.
-    pub proxy_response: UpstreamResponse,
-    /// Proxy response for POST proxies.
-    pub post_response: UpstreamResponse,
-    /// Transcription proxy response.
-    pub transcribe_response: UpstreamResponse,
-    /// Connected cTrader grant.
-    pub ctrader_connection: Option<ConnectedAccount>,
-    /// Broker symbols for agent candles.
-    pub ctrader_symbols: Vec<Value>,
-    /// Broker bars (returned on every fetch; empty simulates the retry path).
-    pub ctrader_bars: Vec<Bar>,
-    /// Bars returned on the *second* fetch (retry path test).
-    pub ctrader_bars_retry: Option<Vec<Bar>>,
-    /// Harvest tick outcome.
-    pub harvest_outcome: HarvestOutcome,
-    /// Error message for `harvest_tick`.
-    pub harvest_error: Option<String>,
-}
-
-impl Default for MockConfig {
-    fn default() -> Self {
-        Self {
-            auth_user: Some("user-1".to_string()),
-            rpc_rate_limit: None,
-            api_key_row: None,
-            api_key_rpc: Ok(true),
-            candle_series: Some(json!({
-                "symbol": "EURUSD", "timeframe": "H1", "bar_count": 2,
-                "last_bar_time": 1700003600, "digits": 5,
-                "updated_at": "2999-01-01T00:00:00Z",
-                "bars": [
-                    {"time": 1700000000, "open": 1.08, "high": 1.09, "low": 1.07, "close": 1.085},
-                    {"time": 1700003600, "open": 1.085, "high": 1.095, "low": 1.08, "close": 1.09}
-                ]
-            })),
-            ff_items: vec![json!({
-                "title": "CPI m/m", "country": "USD", "date": "2026-12-10T13:30:00Z",
-                "impact": "High", "forecast": "0.2%", "previous": "0.3%", "actual": ""
-            })],
-            proxy_response: UpstreamResponse {
-                status: 200,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: br#"{"ok":true}"#.to_vec(),
-            },
-            post_response: UpstreamResponse {
-                status: 200,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: br#"{"choices":[]}"#.to_vec(),
-            },
-            transcribe_response: UpstreamResponse {
-                status: 200,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: br#"{"text":"hello"}"#.to_vec(),
-            },
-            ctrader_connection: Some(ConnectedAccount {
-                access_token: "tok".to_string(),
-                default_account_id: 42,
-                default_is_demo: true,
-            }),
-            ctrader_symbols: vec![
-                json!({"symbolId": 1, "symbolName": "EURUSD", "digits": 5}),
-                json!({"symbolId": 2, "symbolName": "EURUSDm", "digits": 5}),
-                json!({"symbolId": 3, "symbolName": "USDJPY", "digits": 3}),
-            ],
-            ctrader_bars: vec![Bar {
-                time: 1_700_000_000,
-                open: 1.08,
-                high: 1.09,
-                low: 1.07,
-                close: 1.085,
-            }],
-            ctrader_bars_retry: None,
-            harvest_outcome: HarvestOutcome {
-                processed: 3,
-                remaining: 40,
-                errors: Vec::new(),
-                time_capped: false,
-                note: None,
-            },
-            harvest_error: None,
-        }
-    }
-}
+pub use crate::mock_config::MockConfig;
 
 /// Mock upstream recording side-effect calls.
 pub struct MockUpstream {
@@ -125,6 +27,16 @@ pub struct MockUpstream {
     pub touched_keys: Mutex<Vec<String>>,
     /// cTrader candle fetch count.
     pub candle_fetches: Mutex<i64>,
+    /// Persisted rotated-token calls.
+    pub persisted_tokens: Mutex<Vec<crate::upstream::PersistTokenArgs>>,
+    /// Lease acquire/release calls `(user_id, acquire)`.
+    pub lease_calls: Mutex<Vec<(String, bool)>>,
+    /// Recorded lock blocks `(user, portfolio, rule)`.
+    pub lock_blocks: Mutex<Vec<(String, String, String)>>,
+    /// Recorded agent marks.
+    pub agent_marks: Mutex<Vec<Value>>,
+    /// Stored idempotency rows.
+    pub stored_idempotency: Mutex<Vec<crate::upstream::IdempotencyStoreArgs>>,
 }
 
 impl MockUpstream {
@@ -143,6 +55,11 @@ impl MockUpstream {
             deleted_tokens: Mutex::new(Vec::new()),
             touched_keys: Mutex::new(Vec::new()),
             candle_fetches: Mutex::new(0),
+            persisted_tokens: Mutex::new(Vec::new()),
+            lease_calls: Mutex::new(Vec::new()),
+            lock_blocks: Mutex::new(Vec::new()),
+            agent_marks: Mutex::new(Vec::new()),
+            stored_idempotency: Mutex::new(Vec::new()),
         }
     }
 
@@ -270,5 +187,97 @@ impl Upstream for MockUpstream {
             .lock()
             .unwrap()
             .push(user_id.to_string());
+    }
+
+    async fn ctrader_token_row(&self, _user_id: &str) -> Result<Option<Value>, String> {
+        let cfg = self.config.lock().unwrap();
+        if let Some(err) = &cfg.ctrader_token_error {
+            return Err(err.clone());
+        }
+        Ok(cfg.ctrader_token_row.clone())
+    }
+
+    async fn legacy_refresh_token(&self, _user_id: &str) -> Result<String, String> {
+        Ok(self.config.lock().unwrap().legacy_refresh.clone())
+    }
+
+    async fn set_refresh_lease(&self, user_id: &str, acquire: bool) -> Result<bool, String> {
+        self.lease_calls
+            .lock()
+            .unwrap()
+            .push((user_id.to_string(), acquire));
+        if !acquire {
+            return Ok(true);
+        }
+        Ok(self.config.lock().unwrap().lease_granted)
+    }
+
+    async fn persist_rotated_token(
+        &self,
+        args: &crate::upstream::PersistTokenArgs,
+    ) -> Result<(), String> {
+        self.persisted_tokens.lock().unwrap().push(args.clone());
+        let cfg = self.config.lock().unwrap();
+        match &cfg.persist_error {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn portfolio_rows(&self, _user_id: &str) -> Result<Option<Vec<Value>>, String> {
+        Ok(self.config.lock().unwrap().portfolio_rows.clone())
+    }
+
+    async fn portfolio_locks_strict(
+        &self,
+        _user_id: &str,
+        portfolio_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let cfg = self.config.lock().unwrap();
+        if cfg.locks_error {
+            return Err("rest 500".to_string());
+        }
+        Ok(cfg
+            .locks_by_portfolio
+            .get(portfolio_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn user_timezone(&self, _user_id: &str) -> Result<String, String> {
+        Ok(self.config.lock().unwrap().user_timezone.clone())
+    }
+
+    async fn lookup_idempotency(&self, _key: &str) -> Option<Value> {
+        self.config.lock().unwrap().idempotency_row.clone()
+    }
+
+    async fn store_idempotency(&self, args: &crate::upstream::IdempotencyStoreArgs) {
+        self.stored_idempotency.lock().unwrap().push(args.clone());
+    }
+
+    async fn record_lock_block(&self, user_id: &str, portfolio_id: &str, rule: &str) {
+        self.lock_blocks.lock().unwrap().push((
+            user_id.to_string(),
+            portfolio_id.to_string(),
+            rule.to_string(),
+        ));
+    }
+
+    async fn record_agent_mark(&self, row: &Value) {
+        self.agent_marks.lock().unwrap().push(row.clone());
+    }
+
+    async fn service_config_get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.config.lock().unwrap().service_config.get(key).cloned())
+    }
+
+    async fn service_config_set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.config
+            .lock()
+            .unwrap()
+            .service_config
+            .insert(key.to_string(), value.to_string());
+        Ok(())
     }
 }

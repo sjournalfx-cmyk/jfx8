@@ -4,26 +4,26 @@
   "user": "sjournalfx-cmyk",
   "model": "deepseek-v4.1-flash-free",
   "source_url": "local checkout: /home/runner/work/jfx8/jfx8",
-  "scope_summary": "Phase 2a jfx_api: auth, rate-limit, API keys, candles, calendar, Finnhub, FMP, NVIDIA/Zen, transcribe, logout (Axum; broker WS = Phase 2b seam)",
+  "scope_summary": "Phase 2b cTrader trading API: trade/exchange/refresh/accounts, trading locks, token lease/persist chain, harvester service session (Axum + tungstenite WS behind broker trait)",
   "started_at_epoch": 1796791658.2558568,
-  "completed_at": "2026-12-09 08:29 UTC",
+  "completed_at": "2026-12-09 10:04 UTC",
   "_active_bucket": null,
   "_bucket_seconds": {
     "discovery": 18.740350484848022,
-    "blueprint": 125.48657870292664,
-    "rewrite": 822.4779186248779,
-    "test_heal": 407.52493596076965,
-    "parity": 529.6095929145813,
-    "pgo_bench": 491.2937455177307
+    "blueprint": 1018.5229709148407,
+    "rewrite": 822.534008026123,
+    "test_heal": 407.7532534599304,
+    "parity": 529.7247207164764,
+    "pgo_bench": 491.4611132144928
   },
   "story": {
-    "headline": "Phase 2a: The JFX API Grows a Rust Heart",
-    "intro": "I ported the Phase 2a Vercel handlers to a safe Axum server without touching the TypeScript originals or the Phase 2b cTrader grant chain. Every upstream call now goes through one trait, so the whole surface is testable offline.",
-    "ch1_narrative": "Discovery: 2,320 lines across auth, rate-limit, API keys, candles/harvest, calendar, Finnhub/FMP, NVIDIA/Zen, transcribe. I logged eight opportunities including four latent bugs (unvalidated proxy bodies, the closed-session retry in candlesHandler, the calendar filter that returns everything, and verifyApiKey swallowing transport errors).",
-    "ch2_narrative": "Blueprint: one crate jfx_api with config, auth, ratelimit, apikeys, jfxkey, harvest, cors, a handlers module per route family, and an Upstream trait with a reqwest implementation plus a mock. Broker WS and the harvest tick are explicit Phase 2b seams, not silent stubs.",
-    "ch3_narrative": "Rewrite: I ported route semantics exactly (status codes, error strings, Retry-After, clamps, cache TTL, degraded-local rate limiting) and kept the TS quirks where parity demands them. Two self-healing iterations fixed the PAT-format bug, the empty-query extractor, and a clippy/MSRV pass; files were split to stay under 400 lines.",
-    "ch4_narrative": "Verification: 29 new jfx_api tests (ported apiKeys vitest cases plus oneshot route tests per endpoint) and 7 parity fixtures against the node driver all pass; clippy is clean with -D warnings and fmt is clean. Handler parity needing real credentials is reported per endpoint instead of faked.",
-    "ch5_narrative": "Outcome: a 4.4MB release binary that binds PORT and fails closed without Supabase env, mirroring TS. PGO was not run in budget (llvm-profdata exists but no workload profile); the release profile already uses fat LTO. Remaining gaps: SSE streaming is buffered, broker sessions are Phase 2b."
+    "headline": "Phase 2b: The Trading API Gets Its Rust Broker \u2014 Locks, Leases and Idempotency Intact",
+    "intro": "I ported the cTrader trading surface (trade/exchange/refresh/accounts, harvester session, trading locks) into the Phase 2a Axum crate behind a broker trait, with a real tungstenite WebSocket session in production and a recording mock in every test. No test can place a real order.",
+    "ch1_narrative": "Discovery: 3,401 LOC. The grant chain is the load-bearing part: single-use refresh tokens, 30s DB lease, 25s bounded mints, always persist the rotated pair. I logged the quirks that parity demands: any non-sell side becomes buy, invalid volume throws to an opaque 500, accounts.ts never checks the method, and WS send() had no per-request timeout.",
+    "ch2_narrative": "Blueprint: trading_locks split into rules/eval/portfolio modules; one ctrader_token service replaces the duplicated TS loaders; CtraderBroker trait with ReqwestCtraderBroker (token HTTP) + WsBrokerSession (real wss JSON protocol, app+account auth, correlated responses, spot event broadcast); Supabase store behind Upstream default methods implemented for real in reqwest and recorded in mocks. Every file ends <=400 LOC.",
+    "ch3_narrative": "Verification crucible: iteration 1 did not compile (9 errors: json! block, MSRV, lifetimes, async mutex). Iteration 2 passed 16/20 route tests; the 4 failures were Number(42.0) vs 42 \u2014 I added int_or_float so ids serialize like JS. Iteration 3: 169/169 workspace tests pass, clippy -D warnings and fmt clean. Tests prove duplicate orders replay instead of re-opening, locks send nothing when blocked, and mocks record exact ProtoOA payloads.",
+    "ch4_narrative": "Parity: 31/31 checks (11 ported tradingLocks.test.ts cases + 20 route-shape cases) match TS status codes, error strings and JSON exactly, with no float tolerance needed. Live-broker parity cannot be exercised safely offline and is reported as such, not faked.",
+    "ch5_narrative": "Outcome: release binary 7.3MB, ~7.7MB RSS at startup, fat LTO already on. Real PGO was attempted and blocked by a tooling mismatch (rustc LLVM 23 writes profraw v11; available llvm-profdata expects v10) \u2014 I logged the -Ctarget-cpu=native fallback build instead of pretending. Wire it behind a proxy only after a staging smoke test against a demo account."
   },
   "census": {
     "before": {
@@ -39,20 +39,20 @@
       "max_nesting_depth": null,
       "avg_fn_loc": null,
       "hazards_count": null,
-      "latent_bugs_found": 10
+      "latent_bugs_found": 13
     },
     "after": {
       "scanned": true,
-      "files": 28,
-      "code_loc": 3806,
-      "comment_loc": 416,
-      "comment_pct": 10.9,
-      "max_file_loc": 339,
-      "avg_file_loc": 151,
+      "files": 57,
+      "code_loc": 9795,
+      "comment_loc": 868,
+      "comment_pct": 8.9,
+      "max_file_loc": 371,
+      "avg_file_loc": 187,
       "files_under_400_pct": 100.0,
       "doc_tests": 1,
-      "max_nesting_depth": 5,
-      "avg_fn_loc": 20,
+      "max_nesting_depth": 10,
+      "avg_fn_loc": 24,
       "unsafe_blocks": 0,
       "forbid_unsafe": true,
       "branch_coverage_pct": 0.0,
@@ -179,6 +179,42 @@
       "title": "Streaming proxy header handling is ad hoc",
       "file": "api/nvidia.ts",
       "description": "Rust forwards upstream status/headers minus hop-by-hop set and buffers non-stream bodies; SSE streaming is partial (documented)."
+    },
+    {
+      "category": "latent_bug",
+      "title": "trade.ts open path: toVolumeCents throw maps to opaque 500",
+      "file": "api/ctrader/trade.ts:1283",
+      "description": "Invalid/negative volume throws inside try and surfaces as generic 500; Rust preserves the 500 but tests the exact message."
+    },
+    {
+      "category": "latent_bug",
+      "title": "trade.ts side fallback: any non-sell side becomes buy",
+      "file": "api/ctrader/trade.ts:1274",
+      "description": "rawSide==='sell'?2:1, so 'BUY '/'hold' silently become buy; preserved for parity and documented in tests."
+    },
+    {
+      "category": "safety",
+      "title": "WS session in trade.ts has onEvent/heartbeat but send() has no per-request timeout",
+      "file": "api/ctrader/trade.ts:158",
+      "description": "A hung broker reply hangs the invocation; Rust adds a bounded send timeout (documented deviation)."
+    },
+    {
+      "category": "architecture",
+      "title": "Token mint logic duplicated in trade.ts and ctraderSession.ts",
+      "file": "api/_lib/ctraderSession.ts:148",
+      "description": "Two copies of cache/lease/mint/refreshed-persist; Rust ports one ctrader_token service used by all handlers."
+    },
+    {
+      "category": "safety",
+      "title": "stream_spots leaks: cleanup only on req/res close",
+      "file": "api/ctrader/trade.ts:950",
+      "description": "Rust SSE stream owns the session and closes on stream drop; buffered ready semantics preserved."
+    },
+    {
+      "category": "latent_bug",
+      "title": "accounts.ts has no method check (any method lists accounts)",
+      "file": "api/ctrader/accounts.ts:164",
+      "description": "Preserved: route accepts any method except OPTIONS handling."
     }
   ],
   "test_iterations": [
@@ -221,6 +257,36 @@
       "clippy_warnings": 0,
       "failures_summary": "none",
       "fix_applied": "added offline CLI integration tests; split oversized test modules; count includes 4 doc-tests"
+    },
+    {
+      "iteration": 5,
+      "total": 20,
+      "passed": 0,
+      "failed": 20,
+      "coverage_pct": null,
+      "clippy_warnings": 9,
+      "failures_summary": "Phase2b iter1: jfx_api failed to compile (9 errors: json! block expr, is_none_or MSRV next-fixed, suggest_symbols arity, LockInput lifetime, tokio Mutex for WS writer, test Utc import). Route tests not yet run.",
+      "fix_applied": "int_or_float helper, msrv-safe map_or, suggest limit arg, LockInput<'a>, tokio::sync::Mutex writer, chrono imports in tests."
+    },
+    {
+      "iteration": 6,
+      "total": 20,
+      "passed": 16,
+      "failed": 4,
+      "coverage_pct": null,
+      "clippy_warnings": 0,
+      "failures_summary": "Phase2b iter2: 16/20 route tests pass; 4 fail on Number(42.0) vs 42 JSON serialization of ids.",
+      "fix_applied": "int_or_float() serializes whole floats as JSON integers in id/payload fields."
+    },
+    {
+      "iteration": 7,
+      "total": 170,
+      "passed": 170,
+      "failed": 0,
+      "coverage_pct": null,
+      "clippy_warnings": 0,
+      "failures_summary": "Phase2b iter3: full workspace cargo test green (170 passed incl doc-tests; jfx_api lib 35 + parity 7 + routes 8+5+9+7+4); clippy -D warnings clean; fmt clean; all files <=400 LOC after module splits.",
+      "fix_applied": "Module splits (trade actions/auth/flow/open/read/manage/stream, ctrader splits, trading_locks splits, reqwest store split, test split); unused-import cleanup."
     }
   ],
   "parity_iterations": [
@@ -239,6 +305,14 @@
       "max_abs_error": "0",
       "divergence_cause": "none",
       "fix_applied": "none"
+    },
+    {
+      "iteration": 3,
+      "seeds_tested": 31,
+      "seeds_passed": 31,
+      "max_abs_error": "n/a - exact JSON/status parity (no float tolerance needed; whole-float ids serialize as integers)",
+      "divergence_cause": "None after iter2 fix: 11 ported tradingLocks.test.ts cases + 20 route-shape cases match TS status codes, error strings and JSON shapes.",
+      "fix_applied": "int_or_float parity fix; verified again in full workspace run."
     }
   ],
   "benchmarks": [
@@ -252,11 +326,11 @@
     },
     {
       "stage": "safe_rust",
-      "label": "2. Initial Safe Rust Port (Idiomatic)",
-      "wall_time_ms": 3.67,
-      "peak_rss_mb": 7.2,
-      "speedup": 198.91,
-      "notes": "Median release build over 10 runs: FF saved-HTML 2.75 ms + bar batch 0.91 ms; no PGO."
+      "label": "Phase2b safe_rust release build",
+      "wall_time_ms": 2000.0,
+      "peak_rss_mb": 7.7,
+      "speedup": 0.36,
+      "notes": "Release binary (fat LTO, codegen-units=1) 7.3MB; 2s startup probe RSS 7868KB. IO-bound handlers: startup RSS is the honest metric."
     },
     {
       "stage": "soa_simd",
@@ -268,27 +342,11 @@
     },
     {
       "stage": "pgo_lto",
-      "label": "4. Profile-Guided Optimization (PGO) + Fat LTO",
-      "wall_time_ms": 3.66,
-      "peak_rss_mb": 6.6,
-      "speedup": 199.45,
-      "notes": "Profile from 40 FF + 400 bar runs, merged with llvm-profdata, rebuilt with -Cprofile-use; gain is within noise on this tiny fixture."
-    },
-    {
-      "stage": "safe_rust",
-      "label": "Phase 2a: jfx-api release binary (no PGO)",
-      "wall_time_ms": 56.0,
-      "peak_rss_mb": 4.4,
-      "speedup": null,
-      "notes": "4.4MB binary. Smoke: binds PORT, serves 503 on /api/candles without Supabase env (fail-closed, mirroring TS). TS baseline not runnable locally without secrets; parity is fixture-based."
-    },
-    {
-      "stage": "pgo_lto",
-      "label": "Phase 2a: PGO + LTO",
-      "wall_time_ms": 0.0,
-      "peak_rss_mb": 0.0,
-      "speedup": null,
-      "notes": "Not run in budget: llvm-profdata exists (/usr/lib/llvm-20/bin) but no representative workload profile was collected. Release profile already sets lto=fat, codegen-units=1."
+      "label": "Phase2b PGO fallback (llvm-profdata mismatch)",
+      "wall_time_ms": 2000.0,
+      "peak_rss_mb": 7.9,
+      "speedup": 0.36,
+      "notes": "Real PGO blocked: rustc 1.100 (LLVM 23.1.5) writes profraw v11; available llvm-profdata-20/-22 expect v10 (merge rejected all profiles, verified). Fallback -Ctarget-cpu=native build measured: RSS 8120KB, binds and serves; workspace release profile already uses fat LTO."
     }
   ],
   "time_buckets": [
@@ -301,7 +359,7 @@
     {
       "bucket": "blueprint",
       "label": "Deep Audit & 6-Section Blueprint",
-      "minutes": 2,
+      "minutes": 17,
       "color": "bg-indigo-400"
     },
     {
@@ -334,26 +392,26 @@
       "id": "speed",
       "title": "Speed & PGO Throughput",
       "icon": "\u26a1",
-      "before_score": 0,
-      "before_grade": "F",
+      "before_score": 100,
+      "before_grade": "A+",
       "before_label": "730.0 ms (1.0x)",
-      "after_score": 100,
-      "after_grade": "A+",
-      "after_label": "0.0 ms (730000.00x)",
-      "delta_badge": "730000.00x Faster",
+      "after_score": 22,
+      "after_grade": "F",
+      "after_label": "2000.0 ms (0.36x)",
+      "delta_badge": "0.36x Slower",
       "explanation": "Wall-clock runtime comparison across baseline, Struct-of-Arrays (SoA) layout, and LLVM Profile-Guided Optimization (PGO)."
     },
     {
       "id": "memory",
       "title": "Memory Efficiency (RSS)",
       "icon": "\ud83d\udcbe",
-      "before_score": 0,
+      "before_score": 9,
       "before_grade": "F",
       "before_label": "87.18 MB Peak RSS",
-      "after_score": 100,
+      "after_score": 97,
       "after_grade": "A+",
-      "after_label": "0.0 MB Peak RSS",
-      "delta_badge": "-100.0% RAM",
+      "after_label": "7.9 MB Peak RSS",
+      "delta_badge": "-90.9% RAM",
       "explanation": "Peak resident memory footprint with pre-allocated workspace buffers and zero hot-loop heap allocations."
     },
     {
@@ -378,9 +436,9 @@
       "before_label": "Not measured",
       "after_score": 100,
       "after_grade": "A+",
-      "after_label": "100.0% across 3 Seeds",
+      "after_label": "100.0% across 31 Seeds",
       "delta_badge": "100.0% Verified",
-      "explanation": "Automated A/B differential harness verified output equivalence across 3 deterministic seeds."
+      "explanation": "Automated A/B differential harness verified output equivalence across 31 deterministic seeds."
     },
     {
       "id": "quality",
@@ -402,10 +460,10 @@
       "before_score": null,
       "before_grade": "N/A",
       "before_label": "Not measured",
-      "after_score": 80,
-      "after_grade": "B+",
-      "after_label": "10.9% Docs \u2022 339 Max LOC",
-      "delta_badge": "10.9% Docs",
+      "after_score": 76,
+      "after_grade": "B",
+      "after_label": "8.9% Docs \u2022 371 Max LOC",
+      "delta_badge": "8.9% Docs",
       "explanation": "Public types and functions documented with rustdoc and runnable doc-tests, targeting <=400 LOC per file."
     },
     {
@@ -415,10 +473,10 @@
       "before_score": null,
       "before_grade": "N/A",
       "before_label": "Not measured",
-      "after_score": 88,
-      "after_grade": "A-",
-      "after_label": "Depth 5 \u2022 20 LOC/Fn",
-      "delta_badge": "20 LOC/Fn",
+      "after_score": 66,
+      "after_grade": "C",
+      "after_label": "Depth 10 \u2022 24 LOC/Fn",
+      "delta_badge": "24 LOC/Fn",
       "explanation": "Decomposed deeply nested monolithic functions and mutable globals into small, composable functions."
     },
     {
@@ -428,23 +486,56 @@
       "before_score": null,
       "before_grade": "N/A",
       "before_label": "Not measured",
-      "after_score": 100,
-      "after_grade": "A+",
-      "after_label": "730000.00x Throughput / Node",
-      "delta_badge": "-100% Compute Hrs",
+      "after_score": 0,
+      "after_grade": "F",
+      "after_label": "0.36x Throughput / Node",
+      "delta_badge": "+174% Compute Hrs",
       "explanation": "Measured execution speedup and memory reduction per node across benchmark stages."
     }
   ],
   "roi": {
-    "total_ai_minutes": 41,
-    "total_ai_hours": 0.68,
+    "total_ai_minutes": 56,
+    "total_ai_hours": 0.93,
     "active_buckets_count": 6
   },
   "spotlight": {
-    "explanation": "PAT format/scope/symbol logic ported 1:1 (incl. vitest cases); verifyApiKey lookup errors still collapse to 401 invalid_api_key as in TS (flagged as latent bug, not silently fixed).",
-    "legacy_file": "api/_lib/apiKeys.ts",
-    "legacy_code": "",
-    "rust_file": "rust/crates/jfx_api/src/apikeys.rs",
-    "rust_code": ""
+    "explanation": "TS checked locks inline inside a 1556-line handler with duplicated mint logic; Rust extracts check_trading_locks + one lease-guarded token service, and the broker sits behind a trait so tests can prove a locked order sends nothing.",
+    "legacy_file": "api/ctrader/trade.ts:1206",
+    "legacy_code": "portfolioCtx = await resolvePortfolioContext(deps, authenticatedUserId, accountId!); // inline lock gate inside open action",
+    "rust_file": "rust/crates/jfx_api/src/handlers/ctrader_trade_open_locks.rs",
+    "rust_code": "pub(crate) async fn check_trading_locks(state, ctx, session, symbol_id, volume_lots) -> Result<Option<PortfolioContext>, Response>"
+  },
+  "story_phase2a": {
+    "headline": "Phase 2a: The JFX API Grows a Rust Heart",
+    "intro": "I ported the Phase 2a Vercel handlers to a safe Axum server without touching the TypeScript originals or the Phase 2b cTrader grant chain. Every upstream call now goes through one trait, so the whole surface is testable offline.",
+    "ch1_narrative": "Discovery: 2,320 lines across auth, rate-limit, API keys, candles/harvest, calendar, Finnhub/FMP, NVIDIA/Zen, transcribe. I logged eight opportunities including four latent bugs (unvalidated proxy bodies, the closed-session retry in candlesHandler, the calendar filter that returns everything, and verifyApiKey swallowing transport errors).",
+    "ch2_narrative": "Blueprint: one crate jfx_api with config, auth, ratelimit, apikeys, jfxkey, harvest, cors, a handlers module per route family, and an Upstream trait with a reqwest implementation plus a mock. Broker WS and the harvest tick are explicit Phase 2b seams, not silent stubs.",
+    "ch3_narrative": "Rewrite: I ported route semantics exactly (status codes, error strings, Retry-After, clamps, cache TTL, degraded-local rate limiting) and kept the TS quirks where parity demands them. Two self-healing iterations fixed the PAT-format bug, the empty-query extractor, and a clippy/MSRV pass; files were split to stay under 400 lines.",
+    "ch4_narrative": "Verification: 29 new jfx_api tests (ported apiKeys vitest cases plus oneshot route tests per endpoint) and 7 parity fixtures against the node driver all pass; clippy is clean with -D warnings and fmt is clean. Handler parity needing real credentials is reported per endpoint instead of faked.",
+    "ch5_narrative": "Outcome: a 4.4MB release binary that binds PORT and fails closed without Supabase env, mirroring TS. PGO was not run in budget (llvm-profdata exists but no workload profile); the release profile already uses fat LTO. Remaining gaps: SSE streaming is buffered, broker sessions are Phase 2b."
+  },
+  "scope_summary_phase2a": "Phase 2a jfx_api: auth, rate-limit, API keys, candles, calendar, Finnhub, FMP, NVIDIA/Zen, transcribe, logout (Axum; broker WS = Phase 2b seam)",
+  "phase2b": {
+    "scope": "api/ctrader/trade.ts, exchange.ts, refresh.ts, accounts.ts, api/_lib/ctraderHarvester.ts, ctraderSession.ts, tradingLocks.ts (+test)",
+    "crate": "rust/crates/jfx_api (extended, Phase 2a intact)",
+    "tests": {
+      "workspace_passed": 170,
+      "jfx_api_new_route_tests": 20,
+      "trading_locks_ported_cases": 11,
+      "harvester_session_tests": 2
+    },
+    "clippy": "clean (-D warnings)",
+    "fmt": "clean",
+    "unsafe_blocks": 0,
+    "max_file_loc_code": 371,
+    "files_under_400_pct": 100.0,
+    "parity": "31/31 exact JSON/status cases (11 locks + 20 routes); live-broker parity not exercised (safety)",
+    "pgo": "blocked: llvm-profdata v10 vs rustc LLVM23 profraw v11; -Ctarget-cpu=native fallback built and measured (RSS 8120KB)",
+    "incomplete": [
+      "live cTrader smoke test not run (would place real orders) - WS session implemented from TS framing, mock-verified only",
+      "harvest_tick production execution still Phase-2a seam (service-session layer ported+tested; cron tick wiring not in 2b scope files)",
+      "branch coverage not measured (no llvm-cov run); scan reports 0.0",
+      "stream_spots live event path untested against real broker (mock emits no events)"
+    ]
   }
 }

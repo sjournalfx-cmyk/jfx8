@@ -7,16 +7,17 @@ use crate::apikeys::ApiKeyRow;
 use crate::harvest::Bar;
 use crate::ratelimit::RpcRateLimit;
 use crate::upstream::{
-    ConnectedAccount, CtraderCandlesRequest, HarvestOutcome, Upstream, UpstreamResponse,
+    ConnectedAccount, CtraderCandlesRequest, HarvestOutcome, IdempotencyStoreArgs,
+    PersistTokenArgs, Upstream, UpstreamResponse,
 };
 
 /// `reqwest`-backed production upstream.
 #[derive(Debug, Clone)]
 pub struct ReqwestUpstream {
-    client: reqwest::Client,
-    supabase_url: String,
-    anon_key: String,
-    service_key: String,
+    pub(crate) client: reqwest::Client,
+    pub(crate) supabase_url: String,
+    pub(crate) anon_key: String,
+    pub(crate) service_key: String,
 }
 
 impl ReqwestUpstream {
@@ -29,54 +30,6 @@ impl ReqwestUpstream {
             anon_key: anon_key.to_string(),
             service_key: service_key.to_string(),
         }
-    }
-
-    fn service_headers(&self) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(v) = self.service_key.parse() {
-            headers.insert("apikey", v);
-        }
-        if let Ok(v) = format!("Bearer {}", self.service_key).parse() {
-            headers.insert(reqwest::header::AUTHORIZATION, v);
-        }
-        headers
-    }
-
-    async fn rest_get(&self, path: &str) -> Result<UpstreamResponse, String> {
-        let resp = self
-            .client
-            .get(format!("{}{path}", self.supabase_url))
-            .headers(self.service_headers())
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
-            .collect();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok(UpstreamResponse {
-            status,
-            headers,
-            body,
-        })
-    }
-
-    async fn collect(resp: reqwest::Response) -> Result<UpstreamResponse, String> {
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
-            .collect();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok(UpstreamResponse {
-            status,
-            headers,
-            body,
-        })
     }
 }
 
@@ -329,6 +282,62 @@ impl Upstream for ReqwestUpstream {
         Err("harvest broker session is Phase 2b (not wired in this build)".to_string())
     }
 
+    async fn ctrader_token_row(&self, user_id: &str) -> Result<Option<Value>, String> {
+        crate::ctrader_store::ctrader_token_row(self, user_id).await
+    }
+
+    async fn legacy_refresh_token(&self, user_id: &str) -> Result<String, String> {
+        crate::ctrader_store::legacy_refresh_token(self, user_id).await
+    }
+
+    async fn set_refresh_lease(&self, user_id: &str, acquire: bool) -> Result<bool, String> {
+        crate::ctrader_store::set_refresh_lease(self, user_id, acquire).await
+    }
+
+    async fn persist_rotated_token(&self, args: &PersistTokenArgs) -> Result<(), String> {
+        crate::ctrader_store_persist::persist_rotated_token(self, args).await
+    }
+
+    async fn portfolio_rows(&self, user_id: &str) -> Result<Option<Vec<Value>>, String> {
+        crate::ctrader_store::portfolio_rows(self, user_id).await
+    }
+
+    async fn portfolio_locks_strict(
+        &self,
+        user_id: &str,
+        portfolio_id: &str,
+    ) -> Result<Option<Value>, String> {
+        crate::ctrader_store::portfolio_locks_strict(self, user_id, portfolio_id).await
+    }
+
+    async fn user_timezone(&self, user_id: &str) -> Result<String, String> {
+        crate::ctrader_store::user_timezone(self, user_id).await
+    }
+
+    async fn lookup_idempotency(&self, key: &str) -> Option<Value> {
+        crate::ctrader_store::lookup_idempotency(self, key).await
+    }
+
+    async fn store_idempotency(&self, args: &IdempotencyStoreArgs) {
+        crate::ctrader_store::store_idempotency(self, args).await;
+    }
+
+    async fn record_lock_block(&self, user_id: &str, portfolio_id: &str, rule: &str) {
+        crate::ctrader_store::record_lock_block(self, user_id, portfolio_id, rule).await;
+    }
+
+    async fn service_config_get(&self, key: &str) -> Result<Option<String>, String> {
+        crate::ctrader_store::service_config_get(self, key).await
+    }
+
+    async fn service_config_set(&self, key: &str, value: &str) -> Result<(), String> {
+        crate::ctrader_store::service_config_set(self, key, value).await
+    }
+
+    async fn record_agent_mark(&self, row: &Value) {
+        crate::ctrader_store::record_agent_mark(self, row).await;
+    }
+
     async fn delete_ctrader_token(&self, user_id: &str) {
         let _ = self
             .client
@@ -346,8 +355,12 @@ impl Upstream for ReqwestUpstream {
     }
 }
 
+pub(crate) fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 /// Minimal percent-encoding for a single query value (user ids are UUIDs).
-fn urlencoding_simple(value: &str) -> String {
+pub(crate) fn urlencoding_simple(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

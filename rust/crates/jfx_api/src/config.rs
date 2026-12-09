@@ -29,8 +29,18 @@ pub struct Config {
     pub opencode_zen_api_key: String,
     /// `CTRADER_CLIENT_ID`.
     pub ctrader_client_id: String,
+    /// `VITE_CTRADER_CLIENT_ID` (public OAuth id fallback for exchange/refresh).
+    pub vite_ctrader_client_id: String,
     /// `CTRADER_CLIENT_SECRET`.
     pub ctrader_client_secret: String,
+    /// `CTRADER_ALLOWED_REDIRECT_HOSTS` (comma separated extra hosts).
+    pub ctrader_allowed_redirect_hosts: String,
+    /// `CTRADER_SERVICE_REFRESH_TOKEN` (harvester bootstrap only).
+    pub ctrader_service_refresh_token: String,
+    /// `CTRADER_SERVICE_ACCOUNT_ID` (harvester service account).
+    pub ctrader_service_account_id: String,
+    /// `CTRADER_SERVICE_IS_DEMO` (`false` = live; anything else demo).
+    pub ctrader_service_is_demo: String,
     /// `CRON_SECRET`.
     pub cron_secret: String,
     /// `HARVEST_SECRET`.
@@ -78,7 +88,12 @@ impl Config {
             openai_api_key: read("OPENAI_API_KEY"),
             opencode_zen_api_key: read("OPENCODE_ZEN_API_KEY"),
             ctrader_client_id: read("CTRADER_CLIENT_ID"),
+            vite_ctrader_client_id: read("VITE_CTRADER_CLIENT_ID"),
             ctrader_client_secret: read("CTRADER_CLIENT_SECRET"),
+            ctrader_allowed_redirect_hosts: read("CTRADER_ALLOWED_REDIRECT_HOSTS"),
+            ctrader_service_refresh_token: read("CTRADER_SERVICE_REFRESH_TOKEN"),
+            ctrader_service_account_id: read("CTRADER_SERVICE_ACCOUNT_ID"),
+            ctrader_service_is_demo: read("CTRADER_SERVICE_IS_DEMO"),
             cron_secret: read("CRON_SECRET"),
             harvest_secret: read("HARVEST_SECRET"),
             harvest_timeframes: read("HARVEST_TIMEFRAMES"),
@@ -93,6 +108,17 @@ impl Config {
             } else {
                 port
             },
+        }
+    }
+
+    /// OAuth client id with the `VITE_` fallback (exchange/refresh only —
+    /// trade/accounts read `CTRADER_CLIENT_ID` alone, mirrored at call sites).
+    #[must_use]
+    pub fn oauth_client_id(&self) -> &str {
+        if !self.ctrader_client_id.is_empty() {
+            &self.ctrader_client_id
+        } else {
+            &self.vite_ctrader_client_id
         }
     }
 

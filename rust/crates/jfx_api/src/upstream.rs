@@ -180,6 +180,105 @@ pub trait Upstream: Send + Sync {
 
     /// Logout cleanup: delete the user's stored cTrader token row.
     async fn delete_ctrader_token(&self, user_id: &str);
+
+    // ---- Phase 2b cTrader grant-chain store (defaults fail safe/open like
+    // the TS helpers; `ReqwestUpstream` overrides with real REST calls and
+    // `MockUpstream` with recorded fixtures). ----
+
+    /// `user_ctrader_tokens` row for the user (full select), if any.
+    async fn ctrader_token_row(&self, _user_id: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    /// Legacy per-user refresh token (`service_config.ctrader_refresh_<id>`).
+    async fn legacy_refresh_token(&self, _user_id: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    /// Refresh-token lease RPC (`try_/release_ctrader_token_refresh_lock`).
+    /// Acquire returns whether the lease was granted; release always `true`.
+    async fn set_refresh_lease(&self, _user_id: &str, _acquire: bool) -> Result<bool, String> {
+        Err("ctrader_refresh_lock_unavailable".to_string())
+    }
+
+    /// Persist a rotated token pair (upsert first, PATCH fallback — the
+    /// production impl surfaces HTTP status/body on failure, never swallows).
+    async fn persist_rotated_token(&self, _args: &PersistTokenArgs) -> Result<(), String> {
+        Err("persist not implemented by this upstream".to_string())
+    }
+
+    /// All portfolio rows for the user (full select, minimal fallback).
+    async fn portfolio_rows(&self, _user_id: &str) -> Result<Option<Vec<Value>>, String> {
+        Ok(None)
+    }
+
+    /// Strict locks read: `Err` = unreachable (distinct from "no locks").
+    async fn portfolio_locks_strict(
+        &self,
+        _user_id: &str,
+        _portfolio_id: &str,
+    ) -> Result<Option<Value>, String> {
+        Err("portfolio locks unavailable".to_string())
+    }
+
+    /// User timezone from `profiles` (fallback `Africa/Johannesburg`).
+    async fn user_timezone(&self, _user_id: &str) -> Result<String, String> {
+        Ok("Africa/Johannesburg".to_string())
+    }
+
+    /// Completed idempotency row for a key, if any (fail-open `None`).
+    async fn lookup_idempotency(&self, _key: &str) -> Option<Value> {
+        None
+    }
+
+    /// Store a completed idempotency result (best-effort).
+    async fn store_idempotency(&self, _args: &IdempotencyStoreArgs) {}
+
+    /// Record a lock-block telemetry row (best-effort, 2.5s bound in prod).
+    async fn record_lock_block(&self, _user_id: &str, _portfolio_id: &str, _rule: &str) {}
+
+    /// Fire-and-forget agent provenance mark (`agent_trade_marks`).
+    async fn record_agent_mark(&self, _row: &Value) {}
+
+    /// `service_config` value read (harvester rotated-token store).
+    async fn service_config_get(&self, _key: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// `service_config` value upsert (harvester rotated-token store).
+    async fn service_config_set(&self, _key: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Arguments for persisting a rotated cTrader token pair.
+#[derive(Debug, Clone)]
+pub struct PersistTokenArgs {
+    /// Owning user id.
+    pub user_id: String,
+    /// New (rotated) refresh token.
+    pub new_refresh_token: String,
+    /// Previous refresh token (ignored by the store; kept for parity/logging).
+    pub previous_token: Option<String>,
+    /// New access token, when minting.
+    pub new_access_token: Option<String>,
+    /// Access-token expiry (ISO-8601), when minting.
+    pub access_token_expires_at: Option<String>,
+}
+
+/// Arguments for storing a completed idempotent order.
+#[derive(Debug, Clone)]
+pub struct IdempotencyStoreArgs {
+    /// Idempotency key.
+    pub key: String,
+    /// Owning user id.
+    pub user_id: String,
+    /// Broker account id.
+    pub account_id: i64,
+    /// Order-params hash.
+    pub params_hash: String,
+    /// Stored result body (replayed verbatim on duplicate).
+    pub result: Value,
 }
 
 /// Shared handle used in `AppState`.
