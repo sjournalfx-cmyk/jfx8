@@ -4,7 +4,7 @@ Rules: `#![forbid(unsafe_code)]`, <=400 LOC per file, rustdoc, `cargo clippy --a
 Budget: finish well within 90 minutes. If running short, stop porting new items, make everything compile and pass tests, and write the report. Be honest about failures in the report.
 
 
-Phase 2b of the JFX Rust migration (cTrader trading API).
-Scope: api/ctrader/trade.ts, api/ctrader/exchange.ts, api/ctrader/refresh.ts, api/ctrader/accounts.ts, api/_lib/ctraderHarvester.ts, api/_lib/ctraderSession.ts, api/_lib/tradingLocks.ts (+ tradingLocks.test.ts). Add them to the existing Axum crate rust/crates/jfx_api (create it if Phase 2a did not), same URL paths, methods, params, status codes and JSON shapes.
-SAFETY: this code places real trades. Tests must never call cTrader or any broker: the cTrader client sits behind a trait with a mock. Keep every lock, idempotency and validation rule from tradingLocks.ts exactly; port tradingLocks.test.ts into Rust tests and add tests for duplicate-order prevention, volume/side validation and auth.
-Outputs: migration/phase2b-blueprint.md, migration/phase2b_infographic.html, migration/PHASE2B-REPORT.md (endpoint-by-endpoint status, tests, clippy, parity, env vars, what is incomplete).
+Phase 3 of the JFX Rust migration (VPS manager).
+Scope: vps-manager-main.py (FastAPI + httpx + subprocess). Port to a new crate rust/crates/vps_manager: an Axum server binary `vps-manager` with the same routes, API-key header auth (constant-time compare like hmac.compare_digest), CORS, request/response JSON shapes and status codes. Subprocess calls go through a trait so tests never run real system commands; validate/whitelist every argument passed to a command (no shell injection). Do not touch any MT5 or bridge scripts.
+Parity: rust/parity_vps.sh comparing the Python app (via fastapi TestClient with mocks) and the Rust app on the same fixture requests where feasible.
+Outputs: migration/phase3-blueprint.md, migration/phase3_infographic.html, migration/PHASE3-REPORT.md.
