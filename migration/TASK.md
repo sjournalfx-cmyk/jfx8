@@ -1,11 +1,15 @@
-Use the `migrate-to-rust` skill (in ~/.config/opencode/skills/migrate-to-rust) and follow its stages, telemetry and 5-iteration self-heal cap. Local codebase, this repo, already trusted, so Stage 0 confirmation is granted.
-Earlier phases live in rust/ (Cargo workspace). Do not break them: `cargo test --workspace` must still pass. Do not edit or delete any original TS/Python files, vercel.json, package.json or the .github folder. Never commit secrets, keys, tokens or .env files; config comes only from env vars with the same names the original code reads, and each crate gets a .env.example with names only.
-Rules: `#![forbid(unsafe_code)]`, <=400 LOC per file, rustdoc, `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean. No real network calls in tests (use traits and mocks). Append telemetry to migration/migration_telemetry.json (keep earlier entries).
-Budget: finish well within 90 minutes. If running short, stop porting new items, make everything compile and pass tests, and write the report. Be honest about failures in the report.
+# Task: run the Rust jfx_api on Vercel (branch rust-migration only; preview deployments only)
 
+Context: rust/crates/jfx_api is a finished Rust (Axum) port of the Vercel TypeScript API in api/ (auth, API keys, rate limit, economic calendar, Finnhub/FMP proxies, nvidia, transcribe, cTrader exchange/refresh/accounts/trade/candles, trading locks, candle harvest). It has 170+ tests and passes parity against the TS. Today it is a standalone server binary. Pushes to this branch create Vercel PREVIEW deployments only (production deploys only from main, which you must not touch).
 
-Phase 4 of the JFX Rust migration (WebAssembly analytics core).
-Scope: the pure trade-statistics maths used by components/Analytics.tsx, components/analytics/*.tsx, components/Dashboard.tsx and any utils/lib they import (win rate, profit factor, expectancy, drawdown, R-multiples, streaks, per-day/session breakdowns). Find the pure functions; do not port React components.
-Output: new crate rust/crates/jfx_stats (pure Rust lib, no I/O) plus wasm-bindgen exports, built with `wasm-pack build --target web` into rust/crates/jfx_stats/pkg (gitignore pkg), and a typed TS wrapper rust/wasm/jfxStats.ts with the same function signatures as the TS originals. Do NOT edit any existing React/TS file; wiring it in is a later decision.
-Parity: rust/parity_stats.sh (or a node script) running the original TS functions and the WASM functions on the same fixture trades and diffing results (float tolerance 1e-9). Include a benchmark on 10k synthetic trades.
-Outputs: migration/phase4-blueprint.md, migration/phase4_infographic.html, migration/PHASE4-REPORT.md.
+Goal: the Vercel preview deployment of this branch serves the API from Rust, using Vercel's Rust runtime (community runtime "vercel-rust" / crate `vercel_runtime`; read its current README with webfetch for the right version, vercel.json "functions" runtime string and axum adapter).
+
+Steps:
+1. Add a thin Vercel entry point that wraps the existing jfx_api Axum router (one catch-all Rust function, e.g. api/rs/[...path].rs or the layout the runtime requires). Do NOT rewrite the business logic; reuse the jfx_api library. Remove anything a serverless function can't use: no listening on a port, no in-process background loops. The candle harvest must run per request so the existing Vercel cron (/api/candles/harvest, "0 3 * * *") still works.
+2. In vercel.json on this branch, route the same public paths the app already calls (/api/ctrader/*, /api/candles*, /api/economic-calendar, /api/finnhub/*, /api/fmp/*, /api/nvidia, /api/transcribe, /api/keys or whatever exists) to the Rust function, so the frontend needs no change. Keep the TypeScript api/ files in the repo untouched as a fallback; keep the Vite frontend build, headers, CSP and other rewrites exactly as they are.
+3. Config comes only from the same environment variable names the TS API uses (already set in the Vercel project). Never hardcode or commit secrets or .env files. Keep the rust/ workspace building: cargo test --workspace, cargo clippy -- -D warnings, cargo fmt --check must pass.
+4. Make sure the Rust function builds within Vercel limits (Linux x86_64, release profile; trim features if the build is too slow or the bundle too big). Add a short rust/VERCEL.md: how it's wired, which routes go to Rust, and how to roll back (delete the rewrites to return to TS).
+5. Add a GET /api/rs/health route returning {"engine":"rust","version":...} so the preview can be checked.
+6. Do not touch main, production settings, the VPS, or .github/workflows/*.
+
+At the end, print a short report: files changed, test/clippy results, routes moved to Rust, anything incomplete or risky.
