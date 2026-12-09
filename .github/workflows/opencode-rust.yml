@@ -45,9 +45,23 @@ jobs:
           MODEL="${IN_MODEL:-$(cat migration/MODEL 2>/dev/null || echo opencode/deepseek-v4.1-flash-free)}"
           VARIANT="$(cat migration/VARIANT 2>/dev/null || echo high)"
           echo "Model: $MODEL  Variant: $VARIANT"
-          opencode run --print-logs -m "$MODEL" --variant "$VARIANT" "$PROMPT" 2>&1 | tee /tmp/oc.log
+          VFLAG=(); [ -n "$VARIANT" ] && VFLAG=(--variant "$VARIANT")
+          : > /tmp/oc.log
+          ( timeout 100m opencode run --print-logs -m "$MODEL" "${VFLAG[@]}" "$PROMPT" >> /tmp/oc.log 2>&1; echo "exit=$?" >> /tmp/oc.done ) &
+          OCPID=$!
+          tail -f /tmp/oc.log &
+          TAILPID=$!
+          while kill -0 $OCPID 2>/dev/null; do
+            if grep -qE "Free usage limit reached|rate limit|429 Too Many" /tmp/oc.log; then
+              echo "::error::Model limit hit, stopping early"; pkill -f "opencode run" || true; kill $TAILPID || true; exit 1
+            fi
+            sleep 15
+          done
+          kill $TAILPID || true
+          cat /tmp/oc.done 2>/dev/null || true
           if grep -q "Free usage limit reached" /tmp/oc.log; then echo "::error::Free model limit reached"; exit 1; fi
       - name: Commit results to rust-migration
+        if: ${{ !cancelled() }}
         run: |
           git add -A
           if git diff --cached --quiet; then echo "No changes"; exit 0; fi
