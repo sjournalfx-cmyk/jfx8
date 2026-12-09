@@ -1,0 +1,31 @@
+[package]
+name = "jfx_api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe Rust port of the JournalFX Phase 2a Vercel serverless API (Axum)."
+
+[lib]
+name = "jfx_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jfx-api"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tower.workspace = true
+async-trait = "0.1"
+
+[dev-dependencies]
+tower.workspace = true
