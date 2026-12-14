@@ -1,31 +1,24 @@
-# Task: Chart render API (annotated candlestick PNG for any agent)
+# Task: Polish jfx_chart so it matches the reference chart
 
-Branch: `rust-migration`. Work only in the Rust backend. Do NOT add a new Vercel function (Hobby 12-function limit): everything goes through the existing `api/rs.rs` + `rust/crates/jfx_api` router. Do not touch secrets, workflows, `migration/MODEL`, `migration/VARIANT`, or any trade/write endpoint. No cTrader live accounts. Never commit keys or tokens.
+Branch: `rust-migration`. Only touch `rust/crates/jfx_chart`, `rust/crates/jfx_api/src/handlers/charts.rs`, their tests, `docs/CHARTS-API.md`, and `migration/`. No new Vercel function, no secrets, no workflows, no MODEL/VARIANT, no trade/write endpoints.
 
-## Goal
-Any agent harness holding a JFX API key can ask the journal to draw a candlestick chart with its own analysis on it (trendlines, zones, levels, entry/SL/TP, labels) and get a PNG back.
+## Look at these images first
+- `migration/charts/reference-hark-GBPUSD.png` = the target look (clean SMC chart drawn with matplotlib).
+- `migration/charts/before-EURUSD.png`, `before-XAUUSD.png` = current output from live candles with specs `migration/charts/t-EURUSD.json` / `t-XAUUSD.json` and bars `live-EURUSD.json` / `live-XAUUSD.json`.
 
-## Build
-1. New crate `rust/crates/jfx_chart` (pure Rust, no system fonts, no native libs; e.g. `plotters` with the bitmap backend + an embedded TTF via `ab_glyph`, or `tiny-skia` + `fontdue`). Public fn `render(spec: &ChartSpec, bars: &[Bar]) -> Result<Vec<u8>>` returning PNG bytes.
-   - Dark theme, green/red candles, price axis right or left, date/time axis in UTC, title.
-   - Annotation types: `trendline` (two points {time, price}, optional `extend: true`), `hline` (price, label, color, style solid/dashed/dotted), `zone` (from/to price, optional from time, label, color, opacity), `marker` (time, price, text e.g. "LH", "BOS"), and `trade` ({side: buy|sell, entry, stopLoss, takeProfit}) drawn as labeled Entry/SL/TP lines with R:R in the label.
-   - `auto: true` option: detect swing highs/lows (fractal, configurable lookback, default 3), mark HH/HL/LH/LL, mark the latest break of structure (BOS) line, and draw a trendline through the last 2–3 lower highs (downtrend) or higher lows (uptrend). Return what it detected.
-   - Labels must not be clipped; leave right-hand margin for level labels.
-2. Route `POST /api/charts/render` in `jfx_api`, authenticated with the same JFX API key path as `/api/ctrader/trade` (X-API-Key or Bearer), rate-limited like other key routes. Body:
-   `{ "symbol":"GBPUSD", "timeframe":"H1", "count":120, "bars": [optional, {time,open,high,low,close}], "title": "...", "auto": true, "annotations":[...], "format":"png"|"json" }`
-   - If `bars` is absent, load them the same way `/api/ctrader/candles` does (reuse that code path, demo account default).
-   - `format: png` (default) returns `image/png`; `format: json` returns `{ ok, symbol, timeframe, bars_used, detected: {swings, bos, trend}, image_base64 }`.
-   - Validate input (max 1000 bars, max 100 annotations, finite numbers); 400 with a clear error code on bad input.
-   - Also accept `GET /api/charts/render?symbol=..&timeframe=..&count=..&auto=true` for a quick auto chart.
-   - Add the route to `vercel.json` rewrites only if the existing `/api/:path*` rewrite does not already cover it (it should).
-3. CLI binary `jfx-chart` in the same crate: `jfx-chart --spec spec.json --bars bars.json --out chart.png` (bars file may be the raw `/api/ctrader/candles` response with a `bars` array). This lets agents render offline with the same code.
-4. Docs: add a section to the public API docs (wherever the existing `/v1` / ctrader API docs live; if none, `docs/CHARTS-API.md`) with a request/response example and every annotation type.
+## Fix
+1. Title: no overlap. Title top-left; the "BOS down · trend down" status goes on its own line under the title or as a small chip top-left inside the plot, never under the title text.
+2. Level labels (Entry/SL/TP/hline/BOS/Trend/zone): fully readable, never clipped and never drawn over the price-axis numbers. Reserve a right margin wide enough for the longest label + price; stack labels vertically when they would collide (min gap ~ label height). Prices formatted with symbol-aware decimals (5 for FX, 3 for JPY pairs, 2 for XAU/indices), no stray characters.
+3. Swing tags: by default only label the swings that matter, like the reference: the last 3 lower highs (downtrend) or higher lows (uptrend) plus the swing that was broken. Add `"swingLabels": "key"|"all"|"none"` (default `key`). Bigger fractal default for auto (lookback 5 on H1) so noise isn't tagged.
+4. Zones: when `fromTime` is absent and `auto` is on, start the zone at the candle that formed the matched swing and extend right; otherwise full width is OK. Auto mode should add its own supply zone (downtrend: body-to-high of the last lower-high candle) / demand zone (uptrend) like the reference, toggle `"autoZone": true` default.
+5. Trade annotation: entry/SL/TP lines start at the trade's `time` (or last ~25% of the chart if none) and extend right, with the risk (red) and reward (green) boxes only over that span, not the whole width. Label: `Entry 1.07750`, `SL 1.07970 (22.0 pips)`, `TP 1.07310 (44.0 pips) 1:2.00R`.
+6. Trendline: through the detected points, extended only a few bars past the last point, labeled at its end inside the plot.
+7. BOS: dashed horizontal line from the broken swing to the break candle (not full width), label "BOS" at the break.
+8. Keep everything else (API contract, auth, auto JSON). Add the new fields to docs.
 
-## Test (must pass before you finish)
-- Unit tests in `jfx_chart`: render a fixture of 150 synthetic H1 bars (downtrend with a pullback) with every annotation type and `auto: true`; assert PNG magic bytes, image size, and that `auto` finds at least 2 lower highs and a BOS.
-- Route tests in `jfx_api` with the existing mock upstream/broker: 401 without key, 400 on bad spec, 200 `image/png` with inline bars, 200 json with `detected`.
-- Run `cargo test --workspace` and `cargo clippy --workspace -- -D warnings` (in `rust/` and repo root as the workspace requires) and the existing `npm run gate` if it exists. Fix until green.
-- Then build the CLI and render 2 sample charts of popular pairs from fixtures (EURUSD H1 and XAUUSD H1 shaped data you generate) with `auto: true` plus a sample `trade` annotation, saved to `migration/charts/EURUSD-sample.png` and `migration/charts/XAUUSD-sample.png`.
+## Test (must pass)
+- `cargo test --workspace` and `cargo clippy --workspace -- -D warnings` in `rust/`, plus `npm run gate` if present. Add tests: label rectangles never overlap each other or the axis area; label text contains no non-ASCII/garbage chars; `swingLabels:key` labels ≤ 4 swings.
+- Re-render with the CLI from `rust/`: `t-EURUSD.json` + `live-EURUSD.json` → `migration/charts/after-EURUSD.png`, same for XAUUSD. Open them and compare against the reference; iterate until they look like it. Force-add the two PNGs (`git add -f`) so they are committed.
 
 ## Report
-Write `migration/CHARTS-REPORT.md`: files changed, endpoint contract, test results (paste the cargo test summary), and the CLI command used for the two samples.
+Update `migration/CHARTS-REPORT.md` with a "Polish pass" section: what changed, cargo test summary, and the CLI commands.
