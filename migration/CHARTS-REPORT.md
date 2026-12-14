@@ -193,3 +193,109 @@ fixture wiggle; the detector itself was correct).
   HTTP candles handler, so behaviour (auth, symbol resolution, demo
   default, one bounded empty retry) matches `/api/ctrader/candles`
   without duplicating the endpoint.
+
+## Polish pass
+
+Reworked the renderer (`rust/crates/jfx_chart/src/render.rs`, detection in
+`src/lib.rs`, GET params in `jfx_api/src/handlers/charts.rs`) to match
+`migration/charts/reference-hark-GBPUSD.png`. API contract, auth and the
+`auto` JSON shape are unchanged except for the additive fields below;
+docs updated in `docs/CHARTS-API.md`.
+
+What changed:
+
+1. **Title/status** — title top-left on its own line; the
+   `BOS down - trend down` status (ASCII hyphen, no middle-dot glyph) is
+   drawn on the next line underneath, in a taller title block. The two
+   can no longer overlap.
+2. **Level labels** — Entry/SL/TP/hline chips live in a reserved axis
+   margin sized for the longest label plus the longest price number, in
+   their own column next to the plot (price numbers in a separate column
+   beyond them), so labels are never clipped and never drawn over axis
+   numbers. All inside-plot and margin labels pass through
+   `stack_label_rects` (new public helper in `jfx_chart`): colliding
+   labels stack vertically with a minimum gap of the label height.
+   Prices use the new symbol-aware `price_decimals`/`fmt_price` (5 FX,
+   3 JPY, 2 XAU/indices/crypto) with no stray characters; all label text
+   is sanitised to printable ASCII (`sanitize_label`).
+3. **Swing tags** — new `"swingLabels": "key"|"all"|"none"` (default
+   `key`, top-level or nested in `auto`, also a GET query param). `key`
+   tags only the last 3 trend swings (lower highs / higher lows) plus
+   the swing broken by the BOS (≤ 4, `key_swings`/`labelled_swings`);
+   detected JSON still lists every swing. Auto default lookback is now
+   timeframe-aware: 5 on H1, 3 elsewhere (`auto: {"lookback": n}` and
+   top-level `"lookback"` still override).
+4. **Zones** — a zone without `fromTime` while `auto` is on now starts
+   at the latest swing candle whose extreme lies inside the zone band
+   (`matched_swing_time`) and extends right; with `auto` off (or no
+   matching swing) it stays full width. Auto mode also draws its own
+   zone (`"autoZone": true` default, `detected.auto_zone`): supply =
+   body-to-high of the last lower-high candle in a downtrend, demand =
+   body-to-low of the last higher-low candle in an uptrend.
+5. **Trade annotation** — entry/SL/TP lines start at the trade `time`
+   (or the last ~25% of bars when absent) and the red risk / green
+   reward boxes cover only that span. Labels are now e.g.
+   `Entry 1.07750`, `SL 1.07970 (22.0 pips)`,
+   `TP 1.07310 (44.0 pips)  1:2.00R` (`trade_label_texts`; pip sizes:
+   JPY 0.01, XAU/XAG 0.1, indices/crypto ≥100 quotes 1.0, FX 0.0001).
+6. **Trendline (auto)** — through the detected points only, extended
+   just 4 bars past the last point, labelled `Trend` at its end inside
+   the plot (user trendlines keep their `extend` semantics).
+7. **BOS** — dashed segment from the broken swing to the break candle
+   only (previously stretched past the break), labelled `BOS` at the
+   break, inside the plot.
+8. Everything else (endpoint contract, auth, error codes, auto JSON)
+   kept; new fields documented in `docs/CHARTS-API.md`.
+
+New tests: label rectangles never overlap each other or leave the
+margin/plot bounds (`stack_label_rects` unit + integration tests with
+deliberately colliding levels), generated label text is plain ASCII
+(`Entry 1.07750` / `SL 1.07970 (22.0 pips)` / `TP … 1:2.00R`, JPY/XAU
+formatting), `swingLabels: "key"` labels ≤ 4 swings, H1 default
+lookback 5, auto-zone detection/toggle.
+
+Test results (in `rust/`):
+
+```text
+$ cargo test --workspace
+suites=33 passed=247 failed=0        (was 238 before this pass; +9 new)
+  jfx_chart lib:        9 passed     (5 new polish tests)
+  jfx_chart tests/chart.rs: 8 passed (4 new polish tests)
+
+$ cargo clippy --workspace -- -D warnings
+    Finished dev profile            (exit 0; also clean with --all-targets)
+
+$ npm run gate
+npm error Missing script: "gate"    (still no such script — nothing to run)
+```
+
+Re-rendered from `rust/` with the CLI, compared against
+`reference-hark-GBPUSD.png` (key LH tags only, short trendline labelled
+at its end on EURUSD, BOS segments to the break only, right-side supply
+zones, trade boxes only over the last ~25%, margin labels fully
+readable beside — never over — the price numbers). XAUUSD with the H1
+lookback of 5 detects no monotonic trend tail (its last swing high is
+an HH above the prior LH), so no trendline is drawn there; BOS down and
+the auto supply zone are still detected.
+
+```bash
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-EURUSD.json \
+  --bars ../migration/charts/live-EURUSD.json \
+  --out  ../migration/charts/after-EURUSD.png
+# ok, 81696 bytes, 149 bars; BOS down, trend down,
+# auto_zone supply 1.07914-1.07958 at the last lower high
+
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-XAUUSD.json \
+  --bars ../migration/charts/live-XAUUSD.json \
+  --out  ../migration/charts/after-XAUUSD.png
+# ok, 81547 bytes, 149 bars; BOS down, trend none (see above),
+# auto_zone supply 3737.18-3740.12 at the last lower high
+
+git add -f migration/charts/after-EURUSD.png migration/charts/after-XAUUSD.png
+```
+
+(The `*.png` gitignore rule is bypassed with `-f` for the two
+force-added after-images, matching how the `before-*.png` pair is
+tracked.)

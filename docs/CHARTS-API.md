@@ -26,7 +26,9 @@ also works. No key → `401 missing_api_key` / `invalid_api_key`.
     { "time": 1735689600, "open": 1.2700, "high": 1.2710, "low": 1.2690, "close": 1.2705 }
   ],                             // time: unix seconds (ms and ISO-8601 also accepted)
   "title": "GBPUSD H1 - my plan",
-  "auto": true,                  // or {"lookback": 3}
+  "auto": true,                  // or {"lookback": 5}
+  "swingLabels": "key",          // "key" (default) | "all" | "none"
+  "autoZone": true,              // draw the auto supply/demand zone (default true)
   "annotations": [ /* … */ ],    // max 100
   "format": "png"                // "png" (default) | "json"
 }
@@ -41,16 +43,21 @@ default; override with `"isDemo": true|false`, `"accountId"`, or
 
 Every annotation is an object with a `type`. Colours accept names
 (`"red"`, `"green"`, `"blue"`, `"orange"`, `"purple"`, `"yellow"`,
-`"cyan"`, `"white"`, `"gray"`, …) or `"#RRGGBB"`. Labels are drawn in
-chips with a reserved right-hand margin, so they are never clipped.
+`"cyan"`, `"white"`, `"gray"`, …) or `"#RRGGBB"`. Level labels
+(Entry/SL/TP/hline) are drawn as chips in a reserved axis margin sized for
+the longest label plus the price numbers, stacked vertically when they
+would collide — they are fully readable, never clipped, and never drawn
+over the price-axis numbers. Prices are formatted symbol-aware (5 decimals
+for FX, 3 for JPY pairs, 2 for XAU/indices/crypto). The title sits top-left
+with the `BOS … - trend …` status on its own line underneath it.
 
 | type | fields | notes |
 |---|---|---|
 | `trendline` | `points: [{time, price}, {time, price}]`, `extend` (bool), `color`, `label` | `points` also accepts `[[time, price], [time, price]]`, or `p1`/`p2`. `extend: true` projects the line to the right plot edge. |
 | `hline` | `price`, `label`, `color`, `style` | `style`: `solid` \| `dashed` \| `dotted`. Label defaults to the formatted price. |
-| `zone` | `fromPrice`, `toPrice`, `fromTime`/`toTime` (optional), `label`, `color`, `opacity` (0–1, default 0.18) | Shaded price band between the two prices; times default to first/last bar. |
+| `zone` | `fromPrice`, `toPrice`, `fromTime`/`toTime` (optional), `label`, `color`, `opacity` (0–1, default 0.18) | Shaded price band between the two prices. With no `fromTime` and `auto` on, the zone starts at the candle that formed the latest swing inside the band and extends right; otherwise times default to first/last bar (full width). |
 | `marker` | `time`, `price`, `text` (e.g. `"LH"`, `"BOS"`), `color` | Diamond + label at the point. |
-| `trade` | `side` (`buy`\|`sell`), `entry`, `stopLoss`, `takeProfit`, `time` (optional start), `label` | Entry/SL/TP lines with risk/profit shading and labels incl. R:R, e.g. `TP 1.24800  1:2.00R`. Aliases: `sl`, `tp`, `entryPrice`. |
+| `trade` | `side` (`buy`\|`sell`), `entry`, `stopLoss`, `takeProfit`, `time` (optional start), `label` | Entry/SL/TP lines start at `time` (or the last ~25% of the chart) and extend right, with the red risk / green reward boxes only over that span. Labels e.g. `Entry 1.07750`, `SL 1.07970 (22.0 pips)`, `TP 1.07310 (44.0 pips)  1:2.00R`. Aliases: `sl`, `tp`, `entryPrice`. |
 
 Example:
 
@@ -72,13 +79,24 @@ Example:
 Detects market structure from the bars and draws it (and returns it):
 
 - **Fractal swings** — swing highs/lows with a configurable lookback
-  (bars each side, default 3; `{"lookback": 5}` or top-level `"lookback"`),
-  labelled `HH`/`HL`/`LH`/`LL` (equal extremes: `EQH`/`EQL`).
+  (bars each side; default 5 on H1, 3 on other timeframes;
+  `{"lookback": 5}` or top-level `"lookback"`), labelled
+  `HH`/`HL`/`LH`/`LL` (equal extremes: `EQH`/`EQL`). Tags drawn follow
+  `"swingLabels"`: `"key"` (default) labels only the last 3 lower highs
+  (downtrend) / higher lows (uptrend) plus the swing broken by the BOS
+  (at most 4); `"all"` labels every swing; `"none"` labels none. The
+  returned JSON always lists every detected swing.
 - **BOS** — the latest break of structure: a close through the most
   recent confirmed swing high (up) or swing low (down), drawn as a
-  dashed orange level from the swing to the break bar.
+  dashed orange segment from the broken swing to the break bar (not
+  full width), labelled `BOS` at the break.
 - **Trendline** — through the last 2–3 lower highs (downtrend) or
-  higher lows (uptrend), extended to the right edge.
+  higher lows (uptrend), extended only a few bars past the last point
+  and labelled `Trend` at its end inside the plot.
+- **Auto zone** (`"autoZone": true`, default) — supply zone in a
+  downtrend (body-to-high of the last lower-high candle) or demand zone
+  in an uptrend (body-to-low of the last higher-low candle), starting at
+  that candle and extending right. Returned as `detected.auto_zone`.
 
 ### Responses
 
@@ -99,6 +117,8 @@ Detects market structure from the bars and draws it (and returns it):
     "swings": [{"time": 1735761600, "price": 1.2844, "kind": "high", "label": "HH"}],
     "bos": {"direction": "down", "time": 1736172000, "price": 1.2496,
             "swing_time": 1736067600, "swing_price": 1.2496},
+    "auto_zone": {"kind": "supply", "from_price": 1.2602, "to_price": 1.2606,
+                  "time": 1736121600, "swing_time": 1736121600, "swing_price": 1.2606},
     "trend": {"direction": "down",
               "points": [{"time": 1735887600, "price": 1.2764},
                          {"time": 1736121600, "price": 1.2606}]}
@@ -139,8 +159,9 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 
 Query params: `symbol` (required), `timeframe=H1`, `count=120`,
 `auto=true` (default on GET; `auto=false` disables), `lookback`,
-`format=png|json`, `title`, `width`, `height`, `isDemo`, `accountId`,
-`symbolId`, `from`/`to` (epoch).
+`swingLabels=key|all|none`, `autoZone=true|false`, `format=png|json`,
+`title`, `width`, `height`, `isDemo`, `accountId`, `symbolId`,
+`from`/`to` (epoch).
 
 ## Offline CLI (`jfx-chart`)
 
@@ -155,5 +176,5 @@ jfx-chart --spec spec.json --bars bars.json --out chart.png
 object with a `bars` array: `{ "symbol": "EURUSD", "bars": [ … ] }`.
 Bars may also live in the spec's own `"bars"` field. The detected
 structure (`auto`) is printed as JSON to stdout. Specs mirror the POST
-body above (`symbol`, `timeframe`, `title`, `auto`, `annotations`,
-`width`, `height`).
+body above (`symbol`, `timeframe`, `title`, `auto`, `swingLabels`,
+`autoZone`, `annotations`, `width`, `height`).

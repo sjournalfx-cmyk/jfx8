@@ -69,6 +69,8 @@ fn full_spec() -> ChartSpec {
         height: Some(800),
         price_axis_right: true,
         auto: jfx_chart::AutoSpec::On { lookback: 3 },
+        swing_labels: jfx_chart::SwingLabels::Key,
+        auto_zone: true,
         lookback: None,
         annotations: vec![
             Annotation::Trendline {
@@ -184,6 +186,124 @@ fn auto_json_shape() {
     assert_eq!(value["bos"]["direction"], "down");
     assert_eq!(value["trend"]["direction"], "down");
     assert!(value["trend"]["points"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn swing_labels_key_at_most_four() {
+    let bars = fixture_bars();
+    // Default H1 lookback (5) via a parsed spec, tags in "key" mode.
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "auto": true,
+        "swingLabels": "key"
+    }))
+    .expect("spec parses");
+    assert_eq!(spec.effective_lookback(), 5);
+    let (_, detected) = jfx_chart::render_with_detected(&spec, &bars).expect("render");
+    let key = jfx_chart::labelled_swings(&detected, spec.swing_labels);
+    assert!(key.len() <= 4, "key mode must label <= 4 swings, got {}", key.len());
+    assert_eq!(key.len(), jfx_chart::key_swings(&detected).len());
+    let none = jfx_chart::labelled_swings(&detected, jfx_chart::SwingLabels::None);
+    assert!(none.is_empty());
+    let all = jfx_chart::labelled_swings(&detected, jfx_chart::SwingLabels::All);
+    assert_eq!(all.len(), detected.swings.len());
+    // Bad mode is a spec error.
+    let bad = ChartSpec::from_json_value(&serde_json::json!({"swingLabels": "lots"}));
+    assert!(bad.is_err(), "bad swingLabels must be rejected: {bad:?}");
+}
+
+#[test]
+fn auto_zone_detected_and_toggable() {
+    let bars = fixture_bars();
+    let detected = detect(&bars, 3);
+    let zone = detected.auto_zone.clone().expect("auto zone expected");
+    assert_eq!(zone.kind, "supply", "downtrend fixture: {zone:?}");
+    assert!(zone.from_price < zone.to_price);
+    assert_eq!(zone.time, zone.swing_time);
+    let value = serde_json::to_value(&detected).expect("serialize");
+    assert_eq!(value["auto_zone"]["kind"], "supply");
+    // Explicit false parses and defaults true when absent.
+    let off = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "auto": true, "autoZone": false
+    }))
+    .expect("parse off");
+    assert!(!off.auto_zone);
+    let on = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "auto": true
+    }))
+    .expect("parse default");
+    assert!(on.auto_zone);
+}
+
+#[test]
+fn colliding_level_labels_stack_without_overlap() {
+    use jfx_chart::LabelRect;
+    // Simulate the renderer's margin column: three level labels whose
+    // desired positions collide because their prices are 2-4 pips apart.
+    let chip_h = 18.0;
+    let mut rects = vec![
+        LabelRect { x: 830.0, y: 300.0, w: 280.0, h: chip_h },
+        LabelRect { x: 830.0, y: 306.0, w: 200.0, h: chip_h },
+        LabelRect { x: 830.0, y: 312.0, w: 240.0, h: chip_h },
+        LabelRect { x: 830.0, y: 318.0, w: 180.0, h: chip_h },
+    ];
+    jfx_chart::stack_label_rects(&mut rects, 60.0, 772.0, 2.0);
+    for r in &rects {
+        // Inside the plot's right margin column, fully on-canvas.
+        assert!(r.x >= 820.0 && r.x1() <= 1200.0, "label outside margin/canvas: {r:?}");
+        assert!(r.y >= 60.0 && r.y1() <= 772.0, "label outside plot height: {r:?}");
+    }
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            assert!(
+                !rects[i].overlaps(&rects[j], 0.0),
+                "stacked labels overlap: {:?} vs {:?}",
+                rects[i],
+                rects[j]
+            );
+        }
+    }
+    // And a render with deliberately colliding levels succeeds.
+    let bars = fixture_bars();
+    let mut spec = full_spec();
+    spec.annotations = vec![
+        Annotation::Hline {
+            price: 1.2600,
+            label: Some("Level A very close".to_string()),
+            color: None,
+            style: LineStyle::Solid,
+        },
+        Annotation::Hline {
+            price: 1.2603,
+            label: Some("Level B very close".to_string()),
+            color: None,
+            style: LineStyle::Solid,
+        },
+        Annotation::Trade {
+            side: "sell".to_string(),
+            entry: 1.2600,
+            stop_loss: 1.2606,
+            take_profit: 1.2590,
+            time: None,
+            label: None,
+        },
+    ];
+    let png = render(&spec, &bars).expect("colliding labels render");
+    assert_eq!(&png[0..4], &[137, 80, 78, 71]);
+}
+
+#[test]
+fn generated_label_text_is_plain_ascii() {
+    let (entry, sl, tp) =
+        jfx_chart::trade_label_texts("EURUSD", 1.0775, 1.0797, 1.0731, None);
+    assert_eq!(entry, "Entry 1.07750");
+    assert_eq!(sl, "SL 1.07970 (22.0 pips)");
+    assert_eq!(tp, "TP 1.07310 (44.0 pips)  1:2.00R");
+    for t in [&entry, &sl, &tp] {
+        assert!(t.is_ascii(), "label not ASCII: {t}");
+        assert!(!t.contains(['?', '\u{fffd}']), "label has garbage: {t}");
+    }
+    assert_eq!(jfx_chart::fmt_price("USDJPY", 151.2354), "151.235");
+    assert_eq!(jfx_chart::fmt_price("XAUUSD", 3712.5), "3712.50");
 }
 
 #[test]

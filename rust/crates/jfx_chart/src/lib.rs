@@ -23,8 +23,275 @@ use serde_json::Value;
 pub const MAX_BARS: usize = 1000;
 /// Maximum annotations accepted by validation.
 pub const MAX_ANNOTATIONS: usize = 100;
-/// Default fractal lookback for swing detection.
+/// Default fractal lookback for swing detection (non-H1 timeframes).
 pub const DEFAULT_LOOKBACK: usize = 3;
+/// Default fractal lookback on H1 (`auto: true` with no explicit lookback):
+/// larger than the legacy 3 so intraday noise is not tagged as swings.
+pub const DEFAULT_LOOKBACK_H1: usize = 5;
+
+/// Default fractal lookback for a timeframe (`H1`/`1H`/`60` → 5, else 3).
+#[must_use]
+pub fn default_lookback_for_timeframe(timeframe: &str) -> usize {
+    match timeframe.trim().to_ascii_uppercase().as_str() {
+        "H1" | "1H" | "60" | "60M" => DEFAULT_LOOKBACK_H1,
+        _ => DEFAULT_LOOKBACK,
+    }
+}
+
+/// Symbol-aware price decimals: 3 for JPY pairs, 2 for XAU/XAG, indices and
+/// crypto quoted >= 100, 5 for FX majors (incl. sub-1.0 USDCHF-style), else
+/// 5 at/above 1.0 and 6 below it.
+#[must_use]
+pub fn price_decimals(symbol: &str, price: f64) -> usize {
+    let s = symbol.trim().to_ascii_uppercase();
+    if s.contains("JPY") {
+        return 3;
+    }
+    if s.contains("XAU") || s.contains("XAG") || s.contains("BTC") || s.contains("ETH") {
+        return 2;
+    }
+    if is_index_symbol(&s) {
+        return 2;
+    }
+    if price.abs() >= 100.0 {
+        return 2;
+    }
+    let fx_like = ["EUR", "GBP", "AUD", "NZD", "USD", "CHF", "CAD"]
+        .iter()
+        .any(|t| s.contains(t));
+    if fx_like {
+        return 5;
+    }
+    if price.abs() >= 1.0 {
+        5
+    } else {
+        6
+    }
+}
+
+fn is_index_symbol(s: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        "NAS", "USTEC", "US30", "US500", "SPX", "DJI", "NDX", "GER40", "UK100", "JP225",
+        "FRA40", "EU50", "USTECH", "TA35",
+    ];
+    TOKENS.iter().any(|t| s.contains(t))
+}
+
+/// Format a price with [`price_decimals`] (ASCII only, no stray characters).
+#[must_use]
+pub fn fmt_price(symbol: &str, price: f64) -> String {
+    format!("{:.*}", price_decimals(symbol, price), price)
+}
+
+/// Pip size for pips labelling: JPY 0.01, XAU/XAG 0.1, indices/crypto and
+/// other >=100 quotes 1.0, FX 0.0001.
+#[must_use]
+pub fn pip_size(symbol: &str, reference_price: f64) -> f64 {
+    let s = symbol.trim().to_ascii_uppercase();
+    if s.contains("JPY") {
+        0.01
+    } else if s.contains("XAU") || s.contains("XAG") {
+        0.1
+    } else if is_index_symbol(&s)
+        || s.contains("BTC")
+        || s.contains("ETH")
+        || reference_price.abs() >= 100.0
+    {
+        1.0
+    } else {
+        0.0001
+    }
+}
+
+/// Distance in pips between two prices for a symbol.
+#[must_use]
+pub fn pips_between(symbol: &str, a: f64, b: f64) -> f64 {
+    let pip = pip_size(symbol, a);
+    if pip <= 0.0 || !pip.is_finite() {
+        0.0
+    } else {
+        (a - b).abs() / pip
+    }
+}
+
+/// `Entry …`, `SL … (… pips)`, `TP … (… pips) 1:X.XXR` label texts.
+#[must_use]
+pub fn trade_label_texts(
+    symbol: &str,
+    entry: f64,
+    stop_loss: f64,
+    take_profit: f64,
+    prefix: Option<&str>,
+) -> (String, String, String) {
+    let risk_pips = pips_between(symbol, entry, stop_loss);
+    let reward_pips = pips_between(symbol, entry, take_profit);
+    let rr = reward_risk(entry, stop_loss, take_profit);
+    let pfx = prefix.map(|p| format!("{} ", p.trim())).unwrap_or_default();
+    (
+        format!("{pfx}Entry {}", fmt_price(symbol, entry)),
+        format!(
+            "SL {} ({risk_pips:.1} pips)",
+            fmt_price(symbol, stop_loss)
+        ),
+        format!(
+            "TP {} ({reward_pips:.1} pips)  1:{rr:.2}R",
+            fmt_price(symbol, take_profit)
+        ),
+    )
+}
+
+/// Which fractal swings get a text tag: `key` (default), `all`, or `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwingLabels {
+    /// Only the swings that matter (last 3 trend swings + the broken swing).
+    #[default]
+    Key,
+    /// Every detected swing.
+    All,
+    /// No swing tags.
+    None,
+}
+
+impl SwingLabels {
+    /// Parse `"key" | "all" | "none"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "key" => Ok(Self::Key),
+            "all" => Ok(Self::All),
+            "none" => Ok(Self::None),
+            other => Err(ChartError::InvalidSpec(format!(
+                "swingLabels must be \"key\"|\"all\"|\"none\", got '{other}'"
+            ))),
+        }
+    }
+
+    /// Wire value (`"key"` / `"all"` / `"none"`).
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::All => "all",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Axis-aligned label rectangle (final pixels) used by the stacking layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelRect {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width.
+    pub w: f64,
+    /// Height.
+    pub h: f64,
+}
+
+impl LabelRect {
+    /// Right edge.
+    #[must_use]
+    pub fn x1(&self) -> f64 {
+        self.x + self.w
+    }
+
+    /// Bottom edge.
+    #[must_use]
+    pub fn y1(&self) -> f64 {
+        self.y + self.h
+    }
+
+    /// True when the rects overlap (expanded by `gap`) on both axes.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self, gap: f64) -> bool {
+        self.x < other.x1() + gap
+            && other.x < self.x1() + gap
+            && self.y < other.y1() + gap
+            && other.y < self.y1() + gap
+    }
+}
+
+/// De-overlap label rects by moving them only vertically (x is preserved):
+/// sorted top-to-bottom, each rect is pushed below any rect it would hit,
+/// then pulled back up if that overflows `y_max`. Rects end inside
+/// `[y_min, y_max]` (when they fit) and pairwise non-overlapping (with
+/// `min_gap`) among rects whose x ranges overlap.
+pub fn stack_label_rects(rects: &mut [LabelRect], y_min: f64, y_max: f64, min_gap: f64) {
+    let gap = min_gap.max(0.0);
+    let mut order: Vec<usize> = (0..rects.len()).collect();
+    order.sort_by(|&a, &b| {
+        rects[a]
+            .y
+            .partial_cmp(&rects[b].y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| rects[a].x.partial_cmp(&rects[b].x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let clamp_y = |r: &LabelRect| -> f64 {
+        let hi = (y_max - r.h).max(y_min);
+        r.y.clamp(y_min, hi)
+    };
+    for &i in &order {
+        rects[i].y = clamp_y(&rects[i]);
+    }
+    // Forward pass: push down past blockers.
+    let mut placed: Vec<usize> = Vec::new();
+    for &i in &order {
+        for _ in 0..rects.len().max(1) {
+            let blocker = placed
+                .iter()
+                .copied()
+                .find(|&j| rects[i].overlaps(&rects[j], gap));
+            match blocker {
+                Some(j) => rects[i].y = rects[j].y1() + gap,
+                None => break,
+            }
+        }
+        placed.push(i);
+    }
+    // Backward pass if the column overflows the bottom.
+    if order
+        .iter()
+        .any(|&i| rects[i].y1() > y_max + f64::EPSILON)
+    {
+        let mut above: Vec<usize> = Vec::new();
+        for &i in order.iter().rev() {
+            rects[i].y = clamp_y(&rects[i]);
+            for _ in 0..rects.len().max(1) {
+                let blocker = above
+                    .iter()
+                    .copied()
+                    .find(|&j| rects[i].overlaps(&rects[j], gap));
+                match blocker {
+                    Some(j) => rects[i].y = rects[j].y - rects[i].h - gap,
+                    None => break,
+                }
+            }
+            rects[i].y = clamp_y(&rects[i]);
+            above.push(i);
+        }
+        // Final forward sweep from the top anchor (handles clamping fallout).
+        let mut placed: Vec<usize> = Vec::new();
+        for &i in &order {
+            rects[i].y = clamp_y(&rects[i]);
+            for _ in 0..rects.len().max(1) {
+                let blocker = placed
+                    .iter()
+                    .copied()
+                    .find(|&j| rects[i].overlaps(&rects[j], gap));
+                match blocker {
+                    Some(j) => rects[i].y = rects[j].y1() + gap,
+                    None => break,
+                }
+            }
+            if rects[i].y1() > y_max {
+                rects[i].y = (y_max - rects[i].h).max(y_min);
+            }
+            placed.push(i);
+        }
+    }
+}
 /// Default output width (final pixels).
 pub const DEFAULT_WIDTH: u32 = 1200;
 /// Default output height (final pixels).
@@ -558,15 +825,17 @@ impl Serialize for Annotation {
     }
 }
 
-/// `auto` option: `true`, or `{"lookback": 3}` (a.k.a. `swingLookback`).
+/// `auto` option: `true`, or `{"lookback": 5}` (a.k.a. `swingLookback`).
+/// `On { lookback: 0 }` means "use the timeframe default" (`5` on H1, else 3);
+/// `ChartSpec::effective_lookback` resolves it against the spec timeframe.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum AutoSpec {
     /// Disabled.
     #[default]
     Off,
-    /// Enabled with a fractal lookback (bars each side).
+    /// Enabled with a fractal lookback (bars each side); 0 = timeframe default.
     On {
-        /// Fractal lookback.
+        /// Fractal lookback (0 = timeframe default).
         lookback: usize,
     },
 }
@@ -578,29 +847,41 @@ impl AutoSpec {
         matches!(self, Self::On { .. })
     }
 
-    /// Fractal lookback in use.
+    /// Fractal lookback in use (timeframe-agnostic: 0 resolves to the H1
+    /// default, 5; use `ChartSpec::effective_lookback` for the exact value).
     #[must_use]
     pub fn lookback(&self) -> usize {
         match self {
             Self::Off => DEFAULT_LOOKBACK,
+            Self::On { lookback: 0 } => DEFAULT_LOOKBACK_H1,
             Self::On { lookback } => (*lookback).clamp(1, 10),
         }
     }
 
     fn from_value(value: Option<&Value>) -> Self {
+        Self::from_value_with_default(value, DEFAULT_LOOKBACK)
+    }
+
+    fn from_value_with_default(value: Option<&Value>, _default_lookback: usize) -> Self {
+        // No explicit lookback -> 0 sentinel, resolved against the timeframe
+        // by `ChartSpec::effective_lookback` (5 on H1, else 3).
         match value {
-            Some(Value::Bool(true)) => Self::On {
-                lookback: DEFAULT_LOOKBACK,
-            },
+            Some(Value::Bool(true)) => Self::On { lookback: 0 },
             Some(Value::Object(map)) => {
                 let lookback = map
                     .get("lookback")
                     .or_else(|| map.get("swingLookback"))
                     .or_else(|| map.get("swing_lookback"))
                     .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_LOOKBACK as u64) as usize;
+                    .map(|n| n as usize);
                 Self::On {
-                    lookback: lookback.clamp(1, 10),
+                    lookback: lookback.map_or(0, |n| {
+                        if n == 0 {
+                            0
+                        } else {
+                            n.clamp(1, 10)
+                        }
+                    }),
                 }
             }
             _ => Self::Off,
@@ -615,8 +896,8 @@ impl Serialize for AutoSpec {
     {
         match self {
             Self::Off => serializer.serialize_bool(false),
-            Self::On { lookback } => {
-                serde_json::json!({ "lookback": lookback }).serialize(serializer)
+            Self::On { .. } => {
+                serde_json::json!({ "lookback": self.lookback() }).serialize(serializer)
             }
         }
     }
@@ -656,6 +937,14 @@ pub struct ChartSpec {
     /// Auto structure detection.
     #[serde(default)]
     pub auto: AutoSpec,
+    /// Which swings get tags: `key` (default) / `all` / `none`.
+    /// JSON: `"swingLabels"` (alias `"swing_labels"`).
+    #[serde(default, alias = "swing_labels")]
+    pub swing_labels: SwingLabels,
+    /// Draw the auto supply/demand zone when `auto` is on (default `true`).
+    /// JSON: `"autoZone"` (alias `"auto_zone"`).
+    #[serde(default = "default_true", alias = "auto_zone")]
+    pub auto_zone: bool,
     /// Optional top-level fractal lookback override.
     #[serde(default, alias = "swing_lookback")]
     pub lookback: Option<usize>,
@@ -686,6 +975,8 @@ impl Default for ChartSpec {
             height: None,
             price_axis_right: true,
             auto: AutoSpec::Off,
+            swing_labels: SwingLabels::Key,
+            auto_zone: true,
             lookback: None,
             annotations: Vec::new(),
             bars: None,
@@ -717,19 +1008,53 @@ impl ChartSpec {
                 v.as_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case("left"))
             });
+        let timeframe_parsed = value
+            .get("timeframe")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_timeframe);
         let mut lookback = value
             .get("lookback")
             .or_else(|| value.get("swingLookback"))
             .or_else(|| value.get("swing_lookback"))
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let mut auto = AutoSpec::from_value(value.get("auto"));
+        let mut auto = AutoSpec::from_value_with_default(
+            value.get("auto"),
+            default_lookback_for_timeframe(&timeframe_parsed),
+        );
         if let Some(n) = lookback {
             lookback = Some(n.clamp(1, 10));
             if auto.enabled() {
                 auto = AutoSpec::On { lookback: n.clamp(1, 10) };
             }
         }
+        // swingLabels / autoZone: top-level, or nested in the `auto` object.
+        let auto_obj = value.get("auto").and_then(Value::as_object);
+        let swing_labels_raw = value
+            .get("swingLabels")
+            .or_else(|| value.get("swing_labels"))
+            .or_else(|| auto_obj.and_then(|m| m.get("swingLabels")))
+            .or_else(|| auto_obj.and_then(|m| m.get("swing_labels")));
+        let swing_labels = match swing_labels_raw {
+            None => SwingLabels::Key,
+            Some(v) => SwingLabels::parse(
+                v.as_str()
+                    .ok_or_else(|| ChartError::InvalidSpec("swingLabels must be a string".into()))?,
+            )?,
+        };
+        let auto_zone_raw = value
+            .get("autoZone")
+            .or_else(|| value.get("auto_zone"))
+            .or_else(|| auto_obj.and_then(|m| m.get("autoZone")))
+            .or_else(|| auto_obj.and_then(|m| m.get("auto_zone")));
+        let auto_zone = match auto_zone_raw {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                ChartError::InvalidSpec("autoZone must be a boolean".into())
+            })?,
+        };
         let bars = match value.get("bars") {
             Some(Value::Array(items)) => Some(
                 items
@@ -746,12 +1071,7 @@ impl ChartSpec {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            timeframe: value
-                .get("timeframe")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(default_timeframe),
+            timeframe: timeframe_parsed,
             title: json_opt_str(value, &["title"]),
             width: value.get("width").and_then(Value::as_u64).map(|n| n as u32),
             height: value
@@ -764,18 +1084,27 @@ impl ChartSpec {
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             auto,
+            swing_labels,
+            auto_zone,
             lookback,
             annotations,
             bars,
         })
     }
 
-    /// Effective fractal lookback (spec override > auto config > default).
+    /// Effective fractal lookback (spec override > explicit auto lookback >
+    /// timeframe default: 5 on H1, else 3).
     #[must_use]
     pub fn effective_lookback(&self) -> usize {
-        self.lookback
-            .map(|n| n.clamp(1, 10))
-            .unwrap_or_else(|| self.auto.lookback())
+        if let Some(n) = self.lookback {
+            return n.clamp(1, 10);
+        }
+        match self.auto {
+            AutoSpec::On { lookback: 0 } | AutoSpec::Off => {
+                default_lookback_for_timeframe(&self.timeframe)
+            }
+            AutoSpec::On { lookback } => lookback.clamp(1, 10),
+        }
     }
 }
 
@@ -816,6 +1145,37 @@ pub struct TrendDetected {
     pub points: Vec<ChartPoint>,
 }
 
+/// Auto supply/demand zone from the last trend swing candle: in a downtrend
+/// the body-to-high slice of the last lower-high candle (supply); in an
+/// uptrend the body-to-low slice of the last higher-low candle (demand).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AutoZone {
+    /// `supply` (downtrend) or `demand` (uptrend).
+    pub kind: String,
+    /// Lower zone edge price.
+    pub from_price: f64,
+    /// Upper zone edge price.
+    pub to_price: f64,
+    /// Time of the candle that formed the zone (the swing bar).
+    pub time: i64,
+    /// Time of the matched swing (equals `time`).
+    pub swing_time: i64,
+    /// Price of the matched swing extreme (the zone's far edge).
+    pub swing_price: f64,
+}
+
+impl AutoZone {
+    /// Display label (`"Supply zone"` / `"Demand zone"`).
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        if self.kind == "supply" {
+            "Supply zone"
+        } else {
+            "Demand zone"
+        }
+    }
+}
+
 /// Everything `auto` detected (always computed; only drawn when enabled).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Detected {
@@ -825,6 +1185,155 @@ pub struct Detected {
     pub bos: Option<Bos>,
     /// Trendline through the last lower highs / higher lows, if any.
     pub trend: Option<TrendDetected>,
+    /// Auto supply/demand zone from the last trend swing candle, if any.
+    pub auto_zone: Option<AutoZone>,
+}
+
+/// The swings that matter for labelling (`swingLabels: "key"`): the last 3
+/// trend swings (lower highs in a downtrend, higher lows in an uptrend) plus
+/// the swing broken by the latest BOS — at most 4, in time order.
+#[must_use]
+pub fn key_swings(detected: &Detected) -> Vec<Swing> {
+    let mut picked: Vec<Swing> = Vec::new();
+    let push_unique = |s: &Swing, out: &mut Vec<Swing>| {
+        if !out.iter().any(|p| p.time == s.time && p.kind == s.kind) {
+            out.push(s.clone());
+        }
+    };
+    if let Some(trend) = &detected.trend {
+        for point in &trend.points {
+            if let Some(s) = detected
+                .swings
+                .iter()
+                .find(|s| s.time == point.time && (s.price - point.price).abs() < 1e-12)
+            {
+                push_unique(s, &mut picked);
+            }
+        }
+        // Trend points are capped at 3 by detection; belt-and-braces.
+        if picked.len() > 3 {
+            picked = picked[picked.len() - 3..].to_vec();
+        }
+    }
+    if picked.is_empty() {
+        // No trend: fall back to the BOS side's last 3 swings.
+        let down = match (&detected.trend, &detected.bos) {
+            (Some(t), _) => t.direction == "down",
+            (None, Some(b)) => b.direction == "down",
+            (None, None) => true,
+        };
+        let (kind, label) = if down { ("high", "LH") } else { ("low", "HL") };
+        let mut last: Vec<&Swing> = detected
+            .swings
+            .iter()
+            .filter(|s| s.kind == kind && s.label == label)
+            .rev()
+            .take(3)
+            .collect();
+        last.reverse();
+        for s in last {
+            push_unique(s, &mut picked);
+        }
+    }
+    if let Some(bos) = &detected.bos {
+        if let Some(s) = detected
+            .swings
+            .iter()
+            .find(|s| s.time == bos.swing_time && (s.price - bos.swing_price).abs() < 1e-12)
+        {
+            push_unique(s, &mut picked);
+        }
+    }
+    picked.sort_by_key(|s| s.time);
+    picked
+}
+
+/// Swings to tag for a `swingLabels` mode.
+#[must_use]
+pub fn labelled_swings(detected: &Detected, mode: SwingLabels) -> Vec<Swing> {
+    match mode {
+        SwingLabels::Key => key_swings(detected),
+        SwingLabels::All => detected.swings.clone(),
+        SwingLabels::None => Vec::new(),
+    }
+}
+
+/// Latest swing whose extreme price lies inside `[lo, hi]` (used to anchor a
+/// user zone with no `fromTime` at its forming candle when `auto` is on).
+#[must_use]
+pub fn matched_swing_time(swings: &[Swing], lo: f64, hi: f64) -> Option<i64> {
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    swings
+        .iter()
+        .rev()
+        .find(|s| s.price >= lo - 1e-12 && s.price <= hi + 1e-12)
+        .map(|s| s.time)
+}
+
+fn detect_auto_zone(
+    bars: &[Bar],
+    swings: &[Swing],
+    bos: &Option<Bos>,
+    trend: &Option<TrendDetected>,
+) -> Option<AutoZone> {
+    // Anchor swing: last trend point, else last LH/HL on the BOS side.
+    let (down, anchor_time, anchor_price) = if let Some(t) = trend {
+        let last = t.points.last()?;
+        (t.direction == "down", last.time, last.price)
+    } else if let Some(b) = bos {
+        let down = b.direction == "down";
+        let (kind, label) = if down { ("high", "LH") } else { ("low", "HL") };
+        let s = swings
+            .iter()
+            .rev()
+            .find(|s| s.kind == kind && s.label == label)
+            .or_else(|| swings.iter().rev().find(|s| s.kind == kind))?;
+        (down, s.time, s.price)
+    } else {
+        return None;
+    };
+    let bar = bars.iter().find(|b| b.time == anchor_time)?;
+    let body_top = bar.open.max(bar.close);
+    let body_bot = bar.open.min(bar.close);
+    if down {
+        let mut from = body_top;
+        if from >= bar.high {
+            from = body_bot;
+        }
+        if from >= bar.high {
+            from = bar.low;
+        }
+        if from >= bar.high {
+            return None;
+        }
+        Some(AutoZone {
+            kind: "supply".to_string(),
+            from_price: from,
+            to_price: bar.high,
+            time: bar.time,
+            swing_time: anchor_time,
+            swing_price: anchor_price,
+        })
+    } else {
+        let mut to = body_bot;
+        if to <= bar.low {
+            to = body_top;
+        }
+        if to <= bar.low {
+            to = bar.high;
+        }
+        if to <= bar.low {
+            return None;
+        }
+        Some(AutoZone {
+            kind: "demand".to_string(),
+            from_price: bar.low,
+            to_price: to,
+            time: bar.time,
+            swing_time: anchor_time,
+            swing_price: anchor_price,
+        })
+    }
 }
 
 /// Sort bars by time and de-duplicate (last wins) — the renderer's
@@ -1109,10 +1618,15 @@ pub fn detect_trend(bars: &[Bar], lookback: usize) -> Option<TrendDetected> {
 /// Full structure detection for a bar series.
 #[must_use]
 pub fn detect(bars: &[Bar], lookback: usize) -> Detected {
+    let swings = detect_swings(bars, lookback);
+    let bos = detect_bos(bars, lookback);
+    let trend = detect_trend(bars, lookback);
+    let auto_zone = detect_auto_zone(bars, &swings, &bos, &trend);
     Detected {
-        swings: detect_swings(bars, lookback),
-        bos: detect_bos(bars, lookback),
-        trend: detect_trend(bars, lookback),
+        swings,
+        bos,
+        trend,
+        auto_zone,
     }
 }
 
@@ -1272,5 +1786,129 @@ mod tests {
             Err(ChartError::TooManyAnnotations(101))
         ));
         assert!(matches!(validate(&spec, &[]), Err(ChartError::EmptyBars)));
+    }
+
+    #[test]
+    fn swing_labels_and_auto_zone_parsing() {
+        let spec = ChartSpec::from_json_value(&json!({
+            "symbol": "EURUSD", "timeframe": "H1", "auto": true,
+            "swingLabels": "all", "autoZone": false
+        }))
+        .expect("parse");
+        assert_eq!(spec.swing_labels, SwingLabels::All);
+        assert!(!spec.auto_zone);
+        assert_eq!(spec.effective_lookback(), 5, "H1 auto default is 5");
+        let spec2 = ChartSpec::from_json_value(&json!({
+            "symbol": "EURUSD", "timeframe": "M15", "auto": true
+        }))
+        .expect("parse2");
+        assert_eq!(spec2.swing_labels, SwingLabels::Key, "default key");
+        assert!(spec2.auto_zone, "autoZone defaults true");
+        assert_eq!(spec2.effective_lookback(), 3, "non-H1 default is 3");
+        let explicit = ChartSpec::from_json_value(&json!({
+            "symbol": "EURUSD", "timeframe": "H1", "auto": {"lookback": 2},
+            "swingLabels": "none"
+        }))
+        .expect("explicit");
+        assert_eq!(explicit.effective_lookback(), 2);
+        assert_eq!(explicit.swing_labels, SwingLabels::None);
+        let bad = ChartSpec::from_json_value(&json!({"swingLabels": "sometimes"}));
+        assert!(matches!(bad, Err(ChartError::InvalidSpec(_))), "{bad:?}");
+    }
+
+    #[test]
+    fn price_formatting_and_trade_labels_are_ascii() {
+        assert_eq!(price_decimals("EURUSD", 1.0775), 5);
+        assert_eq!(price_decimals("USDJPY", 151.25), 3);
+        assert_eq!(price_decimals("XAUUSD", 3712.0), 2);
+        assert_eq!(price_decimals("USTEC", 21000.0), 2);
+        assert_eq!(fmt_price("EURUSD", 1.0775), "1.07750");
+        let (entry, sl, tp) = trade_label_texts("EURUSD", 1.0775, 1.0797, 1.0731, None);
+        assert_eq!(entry, "Entry 1.07750");
+        assert_eq!(sl, "SL 1.07970 (22.0 pips)");
+        assert_eq!(tp, "TP 1.07310 (44.0 pips)  1:2.00R");
+        for t in [&entry, &sl, &tp] {
+            assert!(t.is_ascii(), "label not ASCII: {t}");
+            assert!(!t.contains('?'), "label has garbage: {t}");
+        }
+        let (_, xsl, xtp) = trade_label_texts("XAUUSD", 3712.0, 3750.0, 3636.0, None);
+        assert_eq!(xsl, "SL 3750.00 (380.0 pips)");
+        assert_eq!(xtp, "TP 3636.00 (760.0 pips)  1:2.00R");
+    }
+
+    #[test]
+    fn key_swings_at_most_four_and_auto_zone() {
+        let bars = fixture_bars();
+        let detected = detect(&bars, 5);
+        let key = key_swings(&detected);
+        assert!(
+            key.len() <= 4,
+            "key swings must be <= 4, got {}: {key:?}",
+            key.len()
+        );
+        assert!(!key.is_empty(), "expected key swings: {detected:?}");
+        let all = labelled_swings(&detected, SwingLabels::All);
+        assert_eq!(all.len(), detected.swings.len());
+        assert!(labelled_swings(&detected, SwingLabels::None).is_empty());
+        let zone = detected.auto_zone.expect("auto zone expected");
+        assert_eq!(zone.kind, "supply");
+        assert!(zone.from_price < zone.to_price);
+        assert_eq!(zone.time, zone.swing_time);
+        // Labelling texts are pure ASCII.
+        for s in &key {
+            assert!(s.label.is_ascii(), "swing label not ASCII: {}", s.label);
+        }
+    }
+
+    #[test]
+    fn stack_label_rects_never_overlap() {
+        let mut rects = vec![
+            LabelRect { x: 100.0, y: 100.0, w: 120.0, h: 18.0 },
+            LabelRect { x: 100.0, y: 104.0, w: 120.0, h: 18.0 },
+            LabelRect { x: 100.0, y: 108.0, w: 120.0, h: 18.0 },
+            LabelRect { x: 100.0, y: 300.0, w: 120.0, h: 18.0 },
+            // Different x column: may stay put relative to the first column.
+            LabelRect { x: 400.0, y: 102.0, w: 80.0, h: 18.0 },
+        ];
+        stack_label_rects(&mut rects, 50.0, 400.0, 2.0);
+        for r in &rects {
+            assert!(r.y >= 50.0 && r.y1() <= 400.0, "rect out of bounds: {r:?}");
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects[i].overlaps(&rects[j], 0.0),
+                    "labels overlap: {:?} vs {:?}",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+        // Bottom overflow pulls the stack back up inside the bounds.
+        let mut tight: Vec<LabelRect> = (0..5)
+            .map(|k| LabelRect {
+                x: 0.0,
+                y: 180.0 + k as f64,
+                w: 90.0,
+                h: 18.0,
+            })
+            .collect();
+        stack_label_rects(&mut tight, 0.0, 200.0, 2.0);
+        for (i, r) in tight.iter().enumerate() {
+            assert!(r.y >= 0.0 && r.y1() <= 200.0, "tight rect {i} oob: {r:?}");
+            for o in tight.iter().skip(i + 1) {
+                assert!(!r.overlaps(o, 0.0), "tight overlap {r:?} vs {o:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn matched_swing_for_zone_start() {
+        let bars = fixture_bars();
+        let swings = detect_swings(&bars, 3);
+        let t = matched_swing_time(&swings, 1.2700, 1.2900)
+            .expect("a swing inside the band");
+        assert!(swings.iter().any(|s| s.time == t));
+        assert_eq!(matched_swing_time(&swings, 9.0, 9.1), None);
     }
 }

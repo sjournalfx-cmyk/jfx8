@@ -3,7 +3,10 @@
 use std::io::Write;
 
 use crate::font_data::{GLYPHS_BOLD, GLYPHS_REGULAR, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
-use crate::{Annotation, ChartError, ChartPoint, Detected, LineStyle, Result, ChartSpec, Bar};
+use crate::{
+    stack_label_rects, Annotation, ChartError, ChartPoint, Detected, LabelRect, LineStyle, Result,
+    ChartSpec, Bar,
+};
 
 const SS: i32 = 2; // supersampling factor
 const BG: [u8; 3] = [16, 19, 26];
@@ -167,13 +170,16 @@ impl Canvas {
     }
 
     fn text_width_final(text: &str, scale: i32) -> f64 {
-        text.chars().count() as f64 * GLYPH_ADVANCE as f64 * scale as f64 / SS as f64
+        sanitize_label(text).chars().count() as f64 * GLYPH_ADVANCE as f64 * scale as f64
+            / SS as f64
     }
 
     /// Draw text with top-left at final (x, y) adjusted by `align`.
     /// Returns drawn width (final px). Glyphs outside ASCII render as '?'.
     #[allow(clippy::too_many_arguments)]
     fn text(&mut self, x: f64, y: f64, text: &str, scale: i32, c: [u8; 3], bold: bool, align: Align) {
+        let clean = sanitize_label(text);
+        let text = clean.as_str();
         let width = Self::text_width_final(text, scale);
         let mut start_x = match align {
             Align::Left => x,
@@ -220,30 +226,20 @@ impl Canvas {
         }
     }
 
-    /// Text on a filled chip; the chip is clamped inside the canvas so
-    /// labels are never clipped. Returns chip width in final px.
-    fn chip_text(&mut self, x: f64, y: f64, text: &str, scale: i32, fg: [u8; 3], align: Align) -> f64 {
-        let tw = Self::text_width_final(text, scale);
-        let th = GLYPH_H as f64 * scale as f64 / SS as f64;
-        let pad = 4.0;
-        let mut cx0 = match align {
-            Align::Left => x,
-            Align::Center => x - (tw + pad * 2.0) / 2.0,
-            Align::Right => x - tw - pad * 2.0,
-        };
-        let max_x = self.w as f64 / SS as f64 - 2.0;
-        if cx0 + tw + pad * 2.0 > max_x {
-            cx0 = (max_x - tw - pad * 2.0).max(1.0);
-        }
-        if cx0 < 1.0 {
-            cx0 = 1.0;
-        }
-        let cy0 = y.max(1.0);
-        self.fill(cx0, cy0, cx0 + tw + pad * 2.0, cy0 + th + 4.0, CHIP_BG);
+    /// Text on a filled chip at an exact (already de-overlapped) rect.
+    fn chip_at(&mut self, rect: &LabelRect, text: &str, scale: i32, fg: [u8; 3]) {
+        self.fill(rect.x, rect.y, rect.x1(), rect.y1(), CHIP_BG);
         // left accent bar
-        self.fill(cx0, cy0, cx0 + 2.0, cy0 + th + 4.0, fg);
-        self.text(cx0 + pad + 2.0, cy0 + 2.0, text, scale, fg, false, Align::Left);
-        tw + pad * 2.0 + 2.0
+        self.fill(rect.x, rect.y, rect.x + 2.0, rect.y1(), fg);
+        self.text(
+            rect.x + 6.0,
+            rect.y + 2.0,
+            text,
+            scale,
+            fg,
+            false,
+            Align::Left,
+        );
     }
 
     fn to_rgb_rows(&self) -> Vec<u8> {
@@ -327,21 +323,62 @@ fn encode_png(rgb_rows: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decimals_for(symbol: &str, price: f64) -> usize {
-    let s = symbol.to_ascii_uppercase();
-    if s.contains("JPY") {
-        3
-    } else if price.abs() >= 100.0 {
-        2
-    } else if price.abs() >= 1.0 {
-        5
-    } else {
-        6
+fn fmt_price(symbol: &str, price: f64) -> String {
+    crate::fmt_price(symbol, price)
+}
+
+/// Chip size (final px) for a text at `scale`: text width + padding/accent,
+/// glyph height + vertical padding.
+fn chip_size(text: &str, scale: i32) -> (f64, f64) {
+    let tw = Canvas::text_width_final(text, scale);
+    let th = GLYPH_H as f64 * scale as f64 / SS as f64;
+    (tw + 10.0, th + 4.0)
+}
+
+/// Make label text safely drawable: ASCII printable kept, common punctuation
+/// mapped to ASCII (`-`, `->`, `<-`), anything else dropped (never `?`).
+pub(crate) fn sanitize_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{00B7}' | '\u{2022}' | '\u{2014}' | '\u{2013}' | '\u{2015}' => out.push('-'),
+            '\u{2192}' => out.push_str("->"),
+            '\u{2190}' => out.push_str("<-"),
+            '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' => out.push('\''),
+            c if (' '..='~').contains(&c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A label queued for stacked placement inside the plot or in the axis margin.
+struct PendingLabel {
+    rect: LabelRect,
+    text: String,
+    color: [u8; 3],
+    chip: bool,
+    bold: bool,
+}
+
+impl PendingLabel {
+    fn chip(rect: LabelRect, text: String, color: [u8; 3]) -> Self {
+        Self {
+            rect,
+            text,
+            color,
+            chip: true,
+            bold: false,
+        }
     }
 }
 
-fn fmt_price(symbol: &str, price: f64) -> String {
-    format!("{:.*}", decimals_for(symbol, price), price)
+/// Shift a rect so it lies fully inside `[x_lo, x_hi] x [y_lo, y_hi]`.
+fn clamp_rect(rect: &mut LabelRect, x_lo: f64, x_hi: f64, y_lo: f64, y_hi: f64) {
+    let max_x = (x_hi - rect.w).max(x_lo);
+    rect.x = rect.x.clamp(x_lo, max_x);
+    let max_y = (y_hi - rect.h).max(y_lo);
+    rect.y = rect.y.clamp(y_lo, max_y);
 }
 
 /// Nice 1/2/5 tick step covering `range` in about `target` intervals.
@@ -491,11 +528,27 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
     let mut canvas = Canvas::new(fw * SS, fh * SS, BG);
 
     let axis_right = spec.price_axis_right;
-    let (margin_left, margin_right) = if axis_right { (14.0, 94.0) } else { (94.0, 14.0) };
-    let title_h = 36.0;
+
+    // Status line ("BOS down - trend down") sits on its own line under the
+    // title, so the taller title block can never overlap the title text.
+    let status_text: Option<String> = if spec.auto.enabled() {
+        let mut bits: Vec<String> = Vec::new();
+        if let Some(bos) = &detected.bos {
+            bits.push(format!("BOS {}", bos.direction));
+        }
+        if let Some(trend) = &detected.trend {
+            bits.push(format!("trend {}", trend.direction));
+        }
+        if bits.is_empty() {
+            None
+        } else {
+            Some(bits.join(" - "))
+        }
+    } else {
+        None
+    };
+    let title_h = if status_text.is_some() { 56.0 } else { 40.0 };
     let bottom = 28.0;
-    let x0 = margin_left;
-    let x1 = fw as f64 - margin_right;
     let y0 = title_h + 4.0;
     let y1 = fh as f64 - bottom;
 
@@ -512,8 +565,12 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
             p_hi = p_hi.max(p);
         }
     }
-    if detected.bos.is_some() || spec.auto.enabled() {
-        // BOS level is a bar extreme already; no expansion needed.
+    let draw_auto_zone = spec.auto.enabled() && spec.auto_zone;
+    if draw_auto_zone {
+        if let Some(z) = &detected.auto_zone {
+            p_lo = p_lo.min(z.from_price).min(z.to_price);
+            p_hi = p_hi.max(z.from_price).max(z.to_price);
+        }
     }
     if !p_lo.is_finite() || !p_hi.is_finite() {
         return Err(ChartError::Render("no finite prices".into()));
@@ -525,6 +582,70 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
     let pad = (p_hi - p_lo) * 0.08;
     p_lo -= pad;
     p_hi += pad;
+
+    // Price ticks (labels sized before the margin is computed).
+    let step = nice_step(p_hi - p_lo, 6.0);
+    let mut ticks: Vec<(f64, String)> = Vec::new();
+    let mut tick = (p_lo / step).ceil() * step;
+    while tick <= p_hi {
+        ticks.push((tick, fmt_price(&spec.symbol, tick)));
+        tick += step;
+    }
+    let tick_w = ticks
+        .iter()
+        .map(|(_, l)| Canvas::text_width_final(l, 1))
+        .fold(0.0f64, f64::max);
+
+    // Level-label texts (hline + trade): their chips live in the axis margin,
+    // in a column separate from the price numbers, so the margin is sized
+    // for the longest label + the longest price. Labels too wide for the
+    // capped margin fall back to stacked chips inside the plot.
+    let mut level_texts: Vec<String> = Vec::new();
+    for annotation in &spec.annotations {
+        match annotation {
+            Annotation::Hline { price, label, .. } => {
+                level_texts.push(
+                    label
+                        .clone()
+                        .unwrap_or_else(|| fmt_price(&spec.symbol, *price)),
+                );
+            }
+            Annotation::Trade {
+                entry,
+                stop_loss,
+                take_profit,
+                label,
+                ..
+            } => {
+                let (e, s, t) =
+                    crate::trade_label_texts(&spec.symbol, *entry, *stop_loss, *take_profit, label.as_deref());
+                level_texts.push(e);
+                level_texts.push(s);
+                level_texts.push(t);
+            }
+            _ => {}
+        }
+    }
+    let cap_margin = (fw as f64 * 0.45).max(140.0);
+    let avail_chip_col = (cap_margin - tick_w - 22.0).max(0.0);
+    let chip_col_w = level_texts
+        .iter()
+        .map(|t| chip_size(t, 1).0)
+        .filter(|w| *w <= avail_chip_col)
+        .fold(0.0f64, f64::max);
+    let margin_axis = if chip_col_w > 0.0 {
+        chip_col_w + tick_w + 22.0
+    } else {
+        tick_w + 14.0
+    }
+    .max(56.0);
+    let (margin_left, margin_right) = if axis_right {
+        (14.0, margin_axis)
+    } else {
+        (margin_axis, 14.0)
+    };
+    let x0 = margin_left;
+    let x1 = fw as f64 - margin_right;
 
     let layout = Layout {
         x0,
@@ -538,10 +659,30 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
         n: bars.len(),
     };
 
+    // Zone start: explicit fromTime wins; otherwise (auto on) the candle
+    // that formed the latest swing inside the zone band; else full width.
+    let zone_start_time = |from_time: Option<i64>, from_price: f64, to_price: f64| -> Option<i64> {
+        if let Some(t) = from_time {
+            Some(t)
+        } else if spec.auto.enabled() {
+            crate::matched_swing_time(&detected.swings, from_price, to_price)
+        } else {
+            None
+        }
+    };
+    // Trade lines start at the trade time, or at the last ~25% of bars.
+    let trade_x0 = |time: Option<i64>| -> f64 {
+        let x = match time {
+            Some(t) => layout.x_for_time(t),
+            None => layout.x_for_index(bars.len().saturating_sub(1) as f64 * 0.75),
+        };
+        x.clamp(x0, x1)
+    };
+
     // Plot background + border.
     canvas.fill(x0, y0, x1, y1, PLOT_BG);
 
-    // Title.
+    // Title top-left; status on its own line underneath it.
     let symbol = if spec.symbol.trim().is_empty() {
         "Chart"
     } else {
@@ -559,25 +700,8 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
         _ => format!("{symbol} {}", spec.timeframe),
     };
     canvas.text(12.0, 8.0, &title, 2, TEXT, true, Align::Left);
-    if spec.auto.enabled() {
-        let mut bits: Vec<String> = Vec::new();
-        if let Some(bos) = &detected.bos {
-            bits.push(format!("BOS {}", bos.direction));
-        }
-        if let Some(trend) = &detected.trend {
-            bits.push(format!("trend {}", trend.direction));
-        }
-        if !bits.is_empty() {
-            canvas.text(
-                x1 - 6.0,
-                10.0,
-                &bits.join("  ·  ").replace('·', "-"),
-                1,
-                MUTED,
-                false,
-                Align::Right,
-            );
-        }
+    if let Some(status) = &status_text {
+        canvas.text(12.0, 40.0, status, 1, MUTED, false, Align::Left);
     }
 
     // ---- zone fills (under candles) + trade risk/TP shading ----
@@ -592,7 +716,8 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 opacity,
                 ..
             } => {
-                let zx0 = from_time.map(|t| layout.x_for_time(t)).unwrap_or(x0);
+                let start = zone_start_time(*from_time, *from_price, *to_price);
+                let zx0 = start.map(|t| layout.x_for_time(t)).unwrap_or(x0);
                 let zx1 = to_time.map(|t| layout.x_for_time(t)).unwrap_or(x1);
                 let (zx0, zx1) = (zx0.max(x0).min(x1), zx1.max(x0).min(x1));
                 let (zy_top, zy_bot) = (
@@ -612,7 +737,7 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 time,
                 ..
             } => {
-                let tx0 = time.map(|t| layout.x_for_time(t)).unwrap_or(x0);
+                let tx0 = trade_x0(*time);
                 let ey = layout.y_for_price(*entry);
                 let profit_up = (side == "buy" && *take_profit > *entry)
                     || (side == "sell" && *take_profit < *entry);
@@ -626,22 +751,41 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
             _ => {}
         }
     }
-
-    // ---- grid ----
-    let step = nice_step(p_hi - p_lo, 6.0);
-    let mut tick = (p_lo / step).ceil() * step;
-    while tick <= p_hi {
-        let ty = layout.y_for_price(tick);
-        if ty > y0 && ty < y1 {
-            canvas.line(x0, ty, x1, ty, GRID, 1.0, LineStyle::Solid);
-            let label = fmt_price(&spec.symbol, tick);
-            if axis_right {
-                canvas.text(x1 + 6.0, ty - 7.0, &label, 1, MUTED, false, Align::Left);
+    // Auto supply/demand zone fill.
+    if draw_auto_zone {
+        if let Some(z) = &detected.auto_zone {
+            let c = if z.kind == "supply" {
+                [239, 83, 80]
             } else {
-                canvas.text(x0 - 6.0, ty - 7.0, &label, 1, MUTED, false, Align::Right);
+                [38, 166, 154]
+            };
+            let zx0 = layout.x_for_time(z.time).clamp(x0, x1);
+            let zy_top = layout.y_for_price(z.to_price.max(z.from_price));
+            let zy_bot = layout.y_for_price(z.to_price.min(z.from_price));
+            if zy_bot > zy_top && x1 > zx0 {
+                canvas.fill_alpha(zx0, zy_top, x1, zy_bot, c, 0.18);
             }
         }
-        tick += step;
+    }
+
+    // ---- grid + price tick labels (own column in the margin) ----
+    for (tick, label) in &ticks {
+        let ty = layout.y_for_price(*tick);
+        if ty > y0 && ty < y1 {
+            canvas.line(x0, ty, x1, ty, GRID, 1.0, LineStyle::Solid);
+            if axis_right {
+                // Level chips occupy the column next to the plot; price
+                // numbers sit in their own column beyond them.
+                let tx = if chip_col_w > 0.0 {
+                    x1 + 4.0 + chip_col_w + 6.0
+                } else {
+                    x1 + 6.0
+                };
+                canvas.text(tx, ty - 7.0, label, 1, MUTED, false, Align::Left);
+            } else {
+                canvas.text(x0 - 6.0, ty - 7.0, label, 1, MUTED, false, Align::Right);
+            }
+        }
     }
     // time ticks (~6)
     let n_ticks = 6usize;
@@ -693,8 +837,49 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
     canvas.line(x0, y0, x0, y1, BORDER, 1.0, LineStyle::Solid);
     canvas.line(x1, y0, x1, y1, BORDER, 1.0, LineStyle::Solid);
 
-    // ---- annotations ----
-    let mut trade_labels: Vec<(f64, String, [u8; 3])> = Vec::new();
+    // ---- annotation lines; labels queued for stacked placement ----
+    let mut margin_labels: Vec<PendingLabel> = Vec::new();
+    let mut inside_labels: Vec<PendingLabel> = Vec::new();
+    // Level labels (hline/trade): margin chips when they fit the reserved
+    // column, else stacked chips inside the plot. Either way the rect never
+    // crosses into the price-number column or off-canvas.
+    let push_level = |text: String,
+                      color: [u8; 3],
+                      price: f64,
+                      margin_labels: &mut Vec<PendingLabel>,
+                      inside_labels: &mut Vec<PendingLabel>| {
+        let (w, h) = chip_size(&text, 1);
+        let cy = layout.y_for_price(price);
+        if w <= avail_chip_col && avail_chip_col > 0.0 {
+            let lx = if axis_right {
+                x1 + 4.0
+            } else {
+                // Right edge of the chip column (beyond the tick column).
+                x0 - 6.0 - tick_w - 6.0 - w
+            };
+            margin_labels.push(PendingLabel::chip(
+                LabelRect {
+                    x: lx,
+                    y: cy - h / 2.0,
+                    w,
+                    h,
+                },
+                text,
+                color,
+            ));
+        } else {
+            let lx = if axis_right { x1 - w - 4.0 } else { x0 + 4.0 };
+            let mut rect = LabelRect {
+                x: lx,
+                y: cy - h / 2.0,
+                w,
+                h,
+            };
+            clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+            inside_labels.push(PendingLabel::chip(rect, text, color));
+        }
+    };
+
     for annotation in &spec.annotations {
         match annotation {
             Annotation::Trendline {
@@ -704,14 +889,13 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 label,
             } => {
                 let c = col(color, [167, 139, 250]);
-                let (mut ax, mut ay) = point_px(&layout, &points[0]);
+                let (ax, ay) = point_px(&layout, &points[0]);
                 let (mut bx, mut by) = point_px(&layout, &points[1]);
                 if *extend && bx > ax {
                     // extend ray to the right plot edge
                     let slope = (by - ay) / (bx - ax);
                     by = ay + slope * (x1 - ax);
                     bx = x1;
-                    let _ = (&mut ax, &mut ay);
                 }
                 if let Some((sx0, sy0, sx1, sy1)) = clip_segment(ax, ay, bx, by, x0, y0, x1, y1) {
                     canvas.line(sx0, sy0, sx1, sy1, c, 1.6, LineStyle::Solid);
@@ -719,14 +903,16 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                         canvas.disc(px, py, 2.2, c);
                     }
                     if let Some(text) = label {
-                        canvas.chip_text(
-                            sx1 - 4.0,
-                            (sy1 - 22.0).clamp(y0 + 2.0, y1 - 20.0),
-                            text,
-                            1,
-                            c,
-                            Align::Right,
-                        );
+                        let (w, h) = chip_size(text, 1);
+                        let mut rect = LabelRect {
+                            x: sx1 - w,
+                            y: sy1 - h - 4.0,
+                            w,
+                            h,
+                        };
+                        clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                        inside_labels
+                            .push(PendingLabel::chip(rect, text.clone(), c));
                     }
                 }
             }
@@ -744,7 +930,7 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 let text = label
                     .clone()
                     .unwrap_or_else(|| fmt_price(&spec.symbol, *price));
-                axis_label(&mut canvas, &layout, axis_right, hy, &text, c, 1);
+                push_level(text, c, *price, &mut margin_labels, &mut inside_labels);
             }
             Annotation::Zone {
                 from_price,
@@ -756,7 +942,8 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 ..
             } => {
                 let c = col(color, [59, 130, 246]);
-                let zx0 = from_time.map(|t| layout.x_for_time(t)).unwrap_or(x0);
+                let start = zone_start_time(*from_time, *from_price, *to_price);
+                let zx0 = start.map(|t| layout.x_for_time(t)).unwrap_or(x0);
                 let zx1 = to_time.map(|t| layout.x_for_time(t)).unwrap_or(x1);
                 let (zx0, zx1) = (zx0.max(x0).min(x1), zx1.max(x0).min(x1));
                 for price in [*from_price, *to_price] {
@@ -767,14 +954,15 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 }
                 if let Some(text) = label {
                     let zy_top = layout.y_for_price((*from_price).max(*to_price));
-                    canvas.chip_text(
-                        zx0 + 6.0,
-                        (zy_top + 4.0).clamp(y0 + 2.0, y1 - 20.0),
-                        text,
-                        1,
-                        c,
-                        Align::Left,
-                    );
+                    let (w, h) = chip_size(text, 1);
+                    let mut rect = LabelRect {
+                        x: zx0 + 6.0,
+                        y: zy_top + 4.0,
+                        w,
+                        h,
+                    };
+                    clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                    inside_labels.push(PendingLabel::chip(rect, text.clone(), c));
                 }
             }
             Annotation::Marker {
@@ -791,22 +979,30 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 canvas.line(mx + 4.0, my, mx, my + 4.0, c, 1.6, LineStyle::Solid);
                 canvas.line(mx, my + 4.0, mx - 4.0, my, c, 1.6, LineStyle::Solid);
                 canvas.line(mx - 4.0, my, mx, my - 4.0, c, 1.6, LineStyle::Solid);
-                let above = my - 20.0 >= y0;
-                let ty = if above { my - 20.0 } else { my + 6.0 };
-                let tw = Canvas::text_width_final(text, 1);
-                let tx = (mx - tw / 2.0).clamp(x0 + 2.0, (x1 - tw - 2.0).max(x0 + 2.0));
-                canvas.fill(tx - 3.0, ty - 2.0, tx + tw + 3.0, ty + 15.0, CHIP_BG);
-                canvas.text(tx, ty, text, 1, c, true, Align::Left);
+                let (w, h) = chip_size(text, 1);
+                let ly = if my - h - 6.0 >= y0 {
+                    my - h - 6.0
+                } else {
+                    my + 6.0
+                };
+                let mut rect = LabelRect {
+                    x: mx - w / 2.0,
+                    y: ly,
+                    w,
+                    h,
+                };
+                clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                inside_labels.push(PendingLabel::chip(rect, text.clone(), c));
             }
             Annotation::Trade {
-                side,
                 entry,
                 stop_loss,
                 take_profit,
                 time,
                 label,
+                ..
             } => {
-                let tx0 = time.map(|t| layout.x_for_time(t)).unwrap_or(x0).clamp(x0, x1);
+                let tx0 = trade_x0(*time);
                 let entry_c = [96, 165, 250];
                 let ey = layout.y_for_price(*entry);
                 let sy = layout.y_for_price(*stop_loss);
@@ -814,85 +1010,77 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 canvas.line(tx0, ey, x1, ey, entry_c, 1.4, LineStyle::Solid);
                 canvas.line(tx0, sy, x1, sy, DOWN, 1.4, LineStyle::Dashed);
                 canvas.line(tx0, ty, x1, ty, UP, 1.4, LineStyle::Dashed);
-                let rr = crate::reward_risk(*entry, *stop_loss, *take_profit);
-                let prefix = label
-                    .as_ref()
-                    .map(|l| format!("{l} "))
-                    .unwrap_or_default();
-                trade_labels.push((
-                    ey,
-                    format!("{prefix}Entry {}", fmt_price(&spec.symbol, *entry)),
-                    entry_c,
-                ));
-                trade_labels.push((
-                    sy,
-                    format!("SL {}", fmt_price(&spec.symbol, *stop_loss)),
-                    DOWN,
-                ));
-                trade_labels.push((
-                    ty,
-                    format!(
-                        "TP {}  1:{rr:.2}R",
-                        fmt_price(&spec.symbol, *take_profit)
-                    ),
-                    UP,
-                ));
-                let _ = side;
+                let (entry_t, sl_t, tp_t) = crate::trade_label_texts(
+                    &spec.symbol,
+                    *entry,
+                    *stop_loss,
+                    *take_profit,
+                    label.as_deref(),
+                );
+                push_level(entry_t, entry_c, *entry, &mut margin_labels, &mut inside_labels);
+                push_level(sl_t, DOWN, *stop_loss, &mut margin_labels, &mut inside_labels);
+                push_level(tp_t, UP, *take_profit, &mut margin_labels, &mut inside_labels);
             }
         }
-    }
-
-    // Trade labels: right-aligned chips inside the plot, de-overlapped.
-    trade_labels.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut last_y = f64::NEG_INFINITY;
-    for (mut ly, text, c) in trade_labels {
-        if ly < last_y + 16.0 {
-            ly = last_y + 16.0;
-        }
-        if ly > y1 - 18.0 {
-            ly = y1 - 18.0;
-        }
-        last_y = ly;
-        canvas.chip_text(x1 - 6.0, ly - 8.0, &text, 1, c, Align::Right);
     }
 
     // ---- auto overlays ----
     if spec.auto.enabled() {
-        let high_c = [251, 191, 36];
-        let low_c = [56, 189, 248];
-        for swing in &detected.swings {
-            let sx = layout.x_for_time(swing.time).clamp(x0, x1);
-            let sy = layout.y_for_price(swing.price).clamp(y0, y1);
-            let c = if swing.kind == "high" { high_c } else { low_c };
-            canvas.disc(sx, sy, 2.4, c);
-            if swing.kind == "high" {
-                canvas.line(sx - 3.5, sy - 4.0, sx, sy - 8.0, c, 1.4, LineStyle::Solid);
-                canvas.line(sx, sy - 8.0, sx + 3.5, sy - 4.0, c, 1.4, LineStyle::Solid);
-                let ly = (sy - 24.0).max(y0 + 2.0);
-                canvas.text(sx, ly, &swing.label, 1, c, true, Align::Center);
-            } else {
-                canvas.line(sx - 3.5, sy + 4.0, sx, sy + 8.0, c, 1.4, LineStyle::Solid);
-                canvas.line(sx, sy + 8.0, sx + 3.5, sy + 4.0, c, 1.4, LineStyle::Solid);
-                let ly = (sy + 10.0).min(y1 - 16.0);
-                canvas.text(sx, ly, &swing.label, 1, c, true, Align::Center);
+        // Auto zone edges + label (fill already drawn under the candles).
+        if draw_auto_zone {
+            if let Some(z) = &detected.auto_zone {
+                let c = if z.kind == "supply" {
+                    [239, 83, 80]
+                } else {
+                    [38, 166, 154]
+                };
+                let zx0 = layout.x_for_time(z.time).clamp(x0, x1);
+                for price in [z.from_price, z.to_price] {
+                    let zy = layout.y_for_price(price);
+                    if zy >= y0 && zy <= y1 {
+                        canvas.line(zx0, zy, x1, zy, c, 1.2, LineStyle::Solid);
+                    }
+                }
+                let zy_top = layout.y_for_price(z.to_price.max(z.from_price));
+                let text = z.label().to_string();
+                let (w, h) = chip_size(&text, 1);
+                let mut rect = LabelRect {
+                    x: zx0 + 6.0,
+                    y: zy_top + 4.0,
+                    w,
+                    h,
+                };
+                clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                inside_labels.push(PendingLabel::chip(rect, text, c));
             }
         }
+        // BOS: dashed segment from the broken swing to the break candle
+        // only (never full width), labelled "BOS" at the break.
         if let Some(bos) = &detected.bos {
             let c = [251, 146, 60];
-            let bx0 = layout.x_for_time(bos.swing_time);
-            let bx1 = layout.x_for_time(bos.time);
+            let bx0 = layout.x_for_time(bos.swing_time).clamp(x0, x1);
+            let bx1 = layout.x_for_time(bos.time).clamp(x0, x1);
             let by = layout.y_for_price(bos.swing_price);
-            if by >= y0 && by <= y1 {
-                let ext = x1.min(bx1 + (x1 - x0) * 0.04);
-                canvas.line(bx0.max(x0), by, ext.max(bx1), by, c, 1.5, LineStyle::Dashed);
+            if by >= y0 && by <= y1 && bx1 > bx0 {
+                canvas.line(bx0, by, bx1, by, c, 1.5, LineStyle::Dashed);
+                let (w, h) = chip_size("BOS", 1);
                 let ly = if bos.direction == "down" {
-                    (by + 6.0).min(y1 - 18.0)
+                    by + 6.0
                 } else {
-                    (by - 24.0).max(y0 + 2.0)
+                    by - h - 6.0
                 };
-                canvas.chip_text(bx1 + 4.0, ly, "BOS", 1, c, Align::Left);
+                let mut rect = LabelRect {
+                    x: bx1 + 4.0,
+                    y: ly,
+                    w,
+                    h,
+                };
+                clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                inside_labels.push(PendingLabel::chip(rect, "BOS".to_string(), c));
             }
         }
+        // Trendline through the detected points, extended only a few bars
+        // past the last point and labelled at its end inside the plot.
         if let Some(trend) = &detected.trend {
             if trend.points.len() >= 2 {
                 let c = [167, 139, 250];
@@ -900,57 +1088,122 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
                 let last = &trend.points[trend.points.len() - 1];
                 let (ax, ay) = point_px(&layout, first);
                 let (bx, by) = point_px(&layout, last);
+                let last_idx = bars
+                    .iter()
+                    .position(|b| b.time == last.time)
+                    .map(|i| i as f64)
+                    .unwrap_or((bars.len().saturating_sub(1)) as f64);
+                let ex = layout.x_for_index(last_idx + 4.0).min(x1);
                 let (ex, ey) = if bx > ax && (bx - ax).abs() > f64::EPSILON {
                     let slope = (by - ay) / (bx - ax);
-                    (x1, ay + slope * (x1 - ax))
+                    (ex, ay + slope * (ex - ax))
                 } else {
                     (bx, by)
                 };
                 if let Some((sx0, sy0, sx1, sy1)) = clip_segment(ax, ay, ex, ey, x0, y0, x1, y1) {
                     canvas.line(sx0, sy0, sx1, sy1, c, 1.6, LineStyle::Solid);
-                    canvas.chip_text(
-                        sx1 - 4.0,
-                        (sy1 - 22.0).clamp(y0 + 2.0, y1 - 20.0),
-                        "Trend",
-                        1,
-                        c,
-                        Align::Right,
-                    );
+                    for point in &trend.points {
+                        let (px, py) = point_px(&layout, point);
+                        canvas.disc(px.clamp(x0, x1), py.clamp(y0, y1), 2.2, c);
+                    }
+                    let (w, h) = chip_size("Trend", 1);
+                    let mut rect = LabelRect {
+                        x: sx1 - w,
+                        y: sy1 - h - 4.0,
+                        w,
+                        h,
+                    };
+                    clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+                    inside_labels.push(PendingLabel::chip(rect, "Trend".to_string(), c));
                 }
+            }
+        }
+        // Swing tags: key swings by default (last 3 trend swings + broken).
+        let high_c = [251, 191, 36];
+        let low_c = [56, 189, 248];
+        for swing in &crate::labelled_swings(detected, spec.swing_labels) {
+            let sx = layout.x_for_time(swing.time).clamp(x0, x1);
+            let sy = layout.y_for_price(swing.price).clamp(y0, y1);
+            let c = if swing.kind == "high" { high_c } else { low_c };
+            canvas.disc(sx, sy, 2.4, c);
+            let tw = Canvas::text_width_final(&swing.label, 1);
+            let (ly, rect) = if swing.kind == "high" {
+                canvas.line(sx - 3.5, sy - 4.0, sx, sy - 8.0, c, 1.4, LineStyle::Solid);
+                canvas.line(sx, sy - 8.0, sx + 3.5, sy - 4.0, c, 1.4, LineStyle::Solid);
+                (
+                    sy - 24.0,
+                    LabelRect {
+                        x: sx - tw / 2.0,
+                        y: sy - 24.0,
+                        w: tw,
+                        h: 14.0,
+                    },
+                )
+            } else {
+                canvas.line(sx - 3.5, sy + 4.0, sx, sy + 8.0, c, 1.4, LineStyle::Solid);
+                canvas.line(sx, sy + 8.0, sx + 3.5, sy + 4.0, c, 1.4, LineStyle::Solid);
+                (
+                    sy + 10.0,
+                    LabelRect {
+                        x: sx - tw / 2.0,
+                        y: sy + 10.0,
+                        w: tw,
+                        h: 14.0,
+                    },
+                )
+            };
+            let _ = ly;
+            let mut rect = rect;
+            clamp_rect(&mut rect, x0 + 2.0, x1 - 2.0, y0 + 2.0, y1 - 2.0);
+            inside_labels.push(PendingLabel {
+                rect,
+                text: swing.label.clone(),
+                color: c,
+                chip: false,
+                bold: true,
+            });
+        }
+    }
+
+    // ---- draw stacked labels (margin column, then inside-plot labels) ----
+    if !margin_labels.is_empty() {
+        let mut rects: Vec<LabelRect> = margin_labels.iter().map(|l| l.rect).collect();
+        stack_label_rects(&mut rects, y0 + 2.0, y1 - 2.0, 2.0);
+        for (label, rect) in margin_labels.iter().zip(rects.iter()) {
+            canvas.chip_at(rect, &label.text, 1, label.color);
+        }
+    }
+    if !inside_labels.is_empty() {
+        let mut rects: Vec<LabelRect> = inside_labels.iter().map(|l| l.rect).collect();
+        stack_label_rects(&mut rects, y0 + 2.0, y1 - 2.0, 2.0);
+        for (label, rect) in inside_labels.iter().zip(rects.iter()) {
+            if label.chip {
+                canvas.chip_at(rect, &label.text, 1, label.color);
+            } else {
+                // Plain swing tags get a small dark backing so a trendline
+                // or level crossing the tag stays readable.
+                canvas.fill(
+                    (rect.x - 2.0).max(x0),
+                    (rect.y - 1.0).max(y0),
+                    (rect.x1() + 2.0).min(x1),
+                    (rect.y1() + 1.0).min(y1),
+                    CHIP_BG,
+                );
+                canvas.text(
+                    rect.x,
+                    rect.y,
+                    &label.text,
+                    1,
+                    label.color,
+                    label.bold,
+                    Align::Left,
+                );
             }
         }
     }
 
     let rows = canvas.to_rgb_rows();
     encode_png(&rows, width, height)
-}
-
-/// Hline label: chip in the price-axis margin when it fits, else a chip
-/// inside the plot at the right edge (never clipped).
-fn axis_label(
-    canvas: &mut Canvas,
-    layout: &Layout,
-    axis_right: bool,
-    y: f64,
-    text: &str,
-    color: [u8; 3],
-    scale: i32,
-) {
-    let chip_y = (y - 8.0).clamp(layout.y0 + 1.0, layout.y1 - 17.0);
-    if axis_right {
-        let avail = canvas.w as f64 / SS as f64 - layout.x1 - 10.0;
-        if Canvas::text_width_final(text, scale) <= avail {
-            canvas.chip_text(layout.x1 + 4.0, chip_y, text, scale, color, Align::Left);
-            return;
-        }
-    } else {
-        let avail = layout.x0 - 10.0;
-        if Canvas::text_width_final(text, scale) <= avail {
-            canvas.chip_text(layout.x0 - 4.0, chip_y, text, scale, color, Align::Right);
-            return;
-        }
-    }
-    canvas.chip_text(layout.x1 - 6.0, chip_y, text, scale, color, Align::Right);
 }
 
 fn format_utc_time(epoch_secs: i64, span_secs: i64) -> String {

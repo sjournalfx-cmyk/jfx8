@@ -295,6 +295,26 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
         .or_else(|| get("swingLookback"))
         .and_then(|v| v.parse::<usize>().ok())
         .map(|n| n.clamp(1, 10));
+    let swing_labels = match get("swingLabels").or_else(|| get("swing_labels")) {
+        None => jfx_chart::SwingLabels::Key,
+        Some(v) => match jfx_chart::SwingLabels::parse(&v) {
+            Ok(s) => s,
+            Err(e) => return Err(bad_request(e.code(), &e.to_string())),
+        },
+    };
+    let auto_zone = match get("autoZone").or_else(|| get("auto_zone")) {
+        None => true,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                return Err(bad_request(
+                    "invalid_spec",
+                    "autoZone must be true or false.",
+                ));
+            }
+        },
+    };
     let mut spec = ChartSpec {
         symbol: get("symbol").unwrap_or_default(),
         timeframe: get("timeframe").unwrap_or_else(|| "H1".to_string()),
@@ -305,12 +325,15 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
             .or_else(|| get("priceAxis"))
             .is_some_and(|v| v.eq_ignore_ascii_case("left")),
         auto: if auto_on {
+            // 0 = timeframe default (5 on H1, else 3), resolved at render.
             jfx_chart::AutoSpec::On {
-                lookback: lookback.unwrap_or(jfx_chart::DEFAULT_LOOKBACK),
+                lookback: lookback.unwrap_or(0),
             }
         } else {
             jfx_chart::AutoSpec::Off
         },
+        swing_labels,
+        auto_zone,
         lookback,
         annotations: Vec::new(),
         bars: None,
