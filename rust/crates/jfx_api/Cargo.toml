@@ -29,6 +29,7 @@ async-trait = "0.1"
 chrono-tz.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
+jfx_chart = { path = "../jfx_chart" }
 
 [dev-dependencies]
 tower.workspace = true

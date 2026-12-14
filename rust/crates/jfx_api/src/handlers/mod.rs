@@ -4,6 +4,7 @@ pub mod agent_candles;
 pub mod agent_helpers;
 pub mod calendar;
 pub mod candles;
+pub mod charts;
 pub mod ctrader_accounts;
 pub mod ctrader_callback;
 pub mod ctrader_exchange;

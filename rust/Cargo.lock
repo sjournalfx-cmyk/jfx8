@@ -914,6 +914,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "hex",
+ "jfx_chart",
  "reqwest",
  "serde",
  "serde_json",
@@ -922,6 +923,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower",
+]
+
+[[package]]
+name = "jfx_chart"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

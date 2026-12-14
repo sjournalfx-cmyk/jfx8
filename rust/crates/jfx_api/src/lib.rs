@@ -143,6 +143,10 @@ pub fn app_with_broker(
             "/api/ctrader/callback",
             any(handlers::ctrader_callback::ctrader_callback),
         )
+        .route(
+            "/api/charts/render",
+            get(handlers::charts::charts_render).post(handlers::charts::charts_render),
+        )
         .with_state(state)
 }
 

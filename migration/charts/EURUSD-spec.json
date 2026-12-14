@@ -1,0 +1,55 @@
+{
+ "symbol": "EURUSD",
+ "timeframe": "H1",
+ "title": "EURUSD H1 - downtrend pullback (sample)",
+ "auto": true,
+ "annotations": [
+  {
+   "type": "trade",
+   "side": "sell",
+   "entry": 1.0745,
+   "stopLoss": 1.0805,
+   "takeProfit": 1.0625,
+   "time": 1736114400
+  },
+  {
+   "type": "hline",
+   "price": 1.065,
+   "label": "Demand",
+   "color": "#f59e0b",
+   "style": "dashed"
+  },
+  {
+   "type": "zone",
+   "fromPrice": 1.092,
+   "toPrice": 1.089,
+   "fromTime": 1735851600,
+   "toTime": 1735923600,
+   "label": "Supply",
+   "color": "blue",
+   "opacity": 0.16
+  },
+  {
+   "type": "marker",
+   "time": 1736013600,
+   "price": 1.0839,
+   "text": "LH"
+  },
+  {
+   "type": "trendline",
+   "points": [
+    {
+     "time": 1735761600,
+     "price": 1.0989
+    },
+    {
+     "time": 1736013600,
+     "price": 1.0839
+    }
+   ],
+   "extend": true,
+   "color": "#a78bfa",
+   "label": "Resistance TL"
+  }
+ ]
+}
