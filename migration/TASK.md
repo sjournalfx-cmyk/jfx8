@@ -1,16 +1,16 @@
-# Task: prepare rust-migration for re-merge into main
+# Task: MEASURE ONLY — where is JFX Journal slow?
 
-Branch: `rust-migration` only. Do NOT touch `main`, `.github/workflows/*`, production settings, or secrets. Do not change any source code.
+Branch: `rust-migration`. Do NOT change any source code, config, `vercel.json`, workflows, or secrets. Only create `migration/PERF-REPORT.md`. Do not call any write/trade endpoint. No cTrader live accounts.
 
-## Why
-PR #3 was merged into main as `454c0ad`, then reverted on main by `b0f892b` (nested routes 404'd). The routing fix is now on this branch (`e5002cb`). Because main already "contains" the old commits, a new PR would not re-apply them. main has nothing else beyond `454c0ad` + `b0f892b` (verified: `454c0ad` tree == `a81900e` tree).
+## Measure (use curl -w timings, 5 runs each, report median + p90 ms, status code)
+1. Production `https://jfx8.vercel.app` (TS backend, public):
+   - `/` HTML (TTFB, total) and each JS/CSS asset it loads (size + time).
+   - API: `/api/economic-calendar`, `/api/candles?symbol=EURUSD&timeframe=H1`, `/api/finnhub/market-news`, `/api/fmp/quote?symbol=AAPL`, `/api/ctrader/accounts` (expect 401, just time it). Note cold (1st) vs warm.
+   - Which Vercel region served it (`x-vercel-id` header).
+2. Build: `npm ci && npx vite build`; list the 10 largest output chunks (raw + gzip KB) and total JS shipped on first load.
+3. Candle freshness: newest candle timestamp returned by `/api/candles` for EURUSD H1, vs now. Read `api/` + `rust/` harvest code and say why the daily harvest could be failing (do not fix).
+4. Startup: from the code, list what runs before the first screen shows (WASM init wait, Supabase session, data fetches) and estimate the blocking steps.
+5. Supabase: from the code, list the queries run on Dashboard/Journal load and whether they are paginated or fetch all trades.
 
-## Do exactly this
-1. `git fetch --unshallow origin || git fetch origin` then `git fetch origin main`.
-2. `git merge -s ours origin/main -m "Merge main into rust-migration (supersede revert b0f892b) for re-merge"`
-3. Check: `git diff e5002cb HEAD --stat` must show ONLY `migration/TASK.md` (no source change). If not empty, stop and report.
-4. Run `cd rust && cargo test --workspace` and `npx vitest run` (just report counts; do not fix anything).
-5. `git -c user.name=opencode-bot -c user.email=228001403+sjournalfx-cmyk@users.noreply.github.com push origin HEAD:rust-migration` (the merge commit must be pushed by you; the workflow's own commit step will see no changes).
-
-## Report
-New HEAD sha, confirmation the tree equals `e5002cb`, test counts.
+## Report (`migration/PERF-REPORT.md`)
+A table of measurements, then the top 5 slowdowns ranked by user-felt impact, each with a one-line suggested fix (do not implement).
