@@ -26,6 +26,7 @@ also works. No key → `401 missing_api_key` / `invalid_api_key`.
     { "time": 1735689600, "open": 1.2700, "high": 1.2710, "low": 1.2690, "close": 1.2705 }
   ],                             // time: unix seconds (ms and ISO-8601 also accepted)
   "title": "GBPUSD H1 - my plan",
+  "style": "hark",               // "hark" (default) | "classic" (legacy renderer)
   "auto": true,                  // or {"lookback": 5}
   "swingLabels": "key",          // "key" (default) | "all" | "none"
   "autoZone": true,              // draw the auto supply/demand zone (default true)
@@ -37,19 +38,64 @@ also works. No key → `401 missing_api_key` / `invalid_api_key`.
 When `bars` is absent, candles are loaded exactly as
 `GET /api/ctrader/candles` does (connected cTrader account, demo by
 default; override with `"isDemo": true|false`, `"accountId"`, or
-`"symbolId"`). `count` is clamped to 1–1000.
+`"symbolId"`). `count` is clamped to 1–1000 (it caps how many bars are
+loaded; hark style then shows only the last 110 of them — see below).
+
+### `"style": "hark"` (default) vs `"classic"`
+
+`hark` is a port of `migration/charts/reference/hark_chart.py` and is the
+default style; `classic` keeps the previous renderer unchanged (all
+loaded bars, timeframe lookback 5 on H1 / 3 else, `swingLabels` modes,
+margin chip column, `SL … (22.0 pips)` / `1:2.00R` labels).
+
+Hark differences:
+
+- Shows only the **last 110 bars**; fractal lookback **3** (explicit
+  `"lookback"` / `auto.lookback` still overrides). Canvas defaults to
+  1320×770 (the reference figure size) when no `width`/`height` given.
+- Tags **only `LH1`–`LH3`** (down structure) or **`HL1`–`HL3`** (up
+  structure, mirrored): walk back from the newest swing high/low, keep
+  each older extreme that is higher (lows: lower), stop at 3 — older
+  swings that break the sequence are skipped, as in the script.
+  Swing highs/lows are window extremes with ties counted.
+- Lavender (`#b39ddb`) trendline `LH1→LH3` (or `HL1→HL3`) extended to
+  `min(n+3, last+12)` bars.
+- **BOS**: newest swing low after `LH1` that a later close broke
+  (mirrored for up: swing high after `HL1` broken upward) — orange
+  (`#ff9800`) dashed line from that swing to break+3 bars, label
+  `BOS <price>`.
+- **Supply zone**: body-top→high of the `LH3` candle (`HL3` mirrored:
+  low→body-bottom demand zone), from that candle rightwards, red/green
+  alpha 0.18, label `Supply`/`Demand` (`"autoZone": false` suppresses).
+- **Trade** annotations: risk (red, alpha 0.15) / reward (green, alpha
+  0.13) boxes and lines from `n-18` to `n+8`, bordered chips at the
+  right end: `Entry X`, `SL X (N pips)`, `TP X (N pips)  1:R.R` with
+  integer pips and one-decimal R (pip: FX 0.0001, JPY 0.01, XAU 0.1,
+  indices 1).
+- Layout/colours match the script: bg `#0d1117`, panel `#131a24`, grid
+  `#222b38`, text `#c9d1d9`, up `#26a69a`, down `#ef5350`; price axis
+  right hugging the plot, x-domain extended to `e+16` (`e = n+8`) so
+  the chips fit, bold title top-left, subtitle
+  `<TF> · times UTC · Hark analysis, not advice`, date ticks every
+  18 bars (`DD Mon HH:MM` UTC), 5% price padding.
+- `format: "json"` returns `detected.lower_highs` (or `higher_lows`),
+  `detected.bos` and `detected.zone` as in the script (plus the classic
+  `swings`/`trend`/`auto_zone` fields, and top-level `style` /
+  `bars_shown`; `bars_used` stays the loaded count).
 
 ### Annotations
 
 Every annotation is an object with a `type`. Colours accept names
 (`"red"`, `"green"`, `"blue"`, `"orange"`, `"purple"`, `"yellow"`,
-`"cyan"`, `"white"`, `"gray"`, …) or `"#RRGGBB"`. Level labels
-(Entry/SL/TP/hline) are drawn as chips in a reserved axis margin sized for
-the longest label plus the price numbers, stacked vertically when they
-would collide — they are fully readable, never clipped, and never drawn
-over the price-axis numbers. Prices are formatted symbol-aware (5 decimals
-for FX, 3 for JPY pairs, 2 for XAU/indices/crypto). The title sits top-left
-with the `BOS … - trend …` status on its own line underneath it.
+`"cyan"`, `"white"`, `"gray"`, …) or `"#RRGGBB"`. In classic style,
+level labels (Entry/SL/TP/hline) are drawn as chips in a reserved axis
+margin sized for the longest label plus the price numbers, stacked
+vertically when they would collide — they are fully readable, never
+clipped, and never drawn over the price-axis numbers. In hark style
+they are bordered chips at the right end of the trade span (see above).
+Prices are formatted symbol-aware (5 decimals for FX, 3 for JPY pairs,
+2 for XAU/indices/crypto). The title sits top-left (classic also draws
+the `BOS … - trend …` status on its own line underneath it).
 
 | type | fields | notes |
 |---|---|---|
@@ -57,7 +103,7 @@ with the `BOS … - trend …` status on its own line underneath it.
 | `hline` | `price`, `label`, `color`, `style` | `style`: `solid` \| `dashed` \| `dotted`. Label defaults to the formatted price. |
 | `zone` | `fromPrice`, `toPrice`, `fromTime`/`toTime` (optional), `label`, `color`, `opacity` (0–1, default 0.18) | Shaded price band between the two prices. With no `fromTime` and `auto` on, the zone starts at the candle that formed the latest swing inside the band and extends right; otherwise times default to first/last bar (full width). |
 | `marker` | `time`, `price`, `text` (e.g. `"LH"`, `"BOS"`), `color` | Diamond + label at the point. |
-| `trade` | `side` (`buy`\|`sell`), `entry`, `stopLoss`, `takeProfit`, `time` (optional start), `label` | Entry/SL/TP lines start at `time` (or the last ~25% of the chart) and extend right, with the red risk / green reward boxes only over that span. Labels e.g. `Entry 1.07750`, `SL 1.07970 (22.0 pips)`, `TP 1.07310 (44.0 pips)  1:2.00R`. Aliases: `sl`, `tp`, `entryPrice`. |
+| `trade` | `side` (`buy`\|`sell`), `entry`, `stopLoss`, `takeProfit`, `time` (optional start), `label` | Classic: Entry/SL/TP lines start at `time` (or the last ~25% of the chart) and extend right, with the red risk / green reward boxes only over that span. Labels e.g. `Entry 1.07750`, `SL 1.07970 (22.0 pips)`, `TP 1.07310 (44.0 pips)  1:2.00R`. Hark: span is always `n-18..n+8` and labels use integer pips / `1:2.0R`. Aliases: `sl`, `tp`, `entryPrice`. |
 
 Example:
 
@@ -76,7 +122,10 @@ Example:
 
 ### `auto: true`
 
-Detects market structure from the bars and draws it (and returns it):
+In hark style the structure overlay (LH/HL tags, trendline, BOS, zone)
+is drawn as described in the hark section above. In classic style,
+`auto: true` detects market structure from the bars and draws it (and
+returns it):
 
 - **Fractal swings** — swing highs/lows with a configurable lookback
   (bars each side; default 5 on H1, 3 on other timeframes;
@@ -102,18 +151,24 @@ Detects market structure from the bars and draws it (and returns it):
 
 - `format: "png"` (default) → `200 image/png`, dark theme, green/red
   candles, price axis right (or `"priceAxis": "left"`), UTC time axis.
-  Optional `"width"`/`"height"` (default 1200×800, clamped 400×2400 /
-  300×1600).
+  Optional `"width"`/`"height"` (default 1200×800 classic, 1320×770
+  hark, clamped 400×2400 / 300×1600).
 - `format: "json"` → `200` JSON, same chart as base64 plus the detected
-  structure:
+  structure (`style`, `bars_used`, `bars_shown`; in hark style
+  `detected` also carries `lower_highs`/`higher_lows` and `zone`):
 
 ```json
 {
   "ok": true,
   "symbol": "GBPUSD",
   "timeframe": "H1",
+  "style": "hark",
   "bars_used": 150,
+  "bars_shown": 110,
   "detected": {
+    "lower_highs": [{"time": 1735887600, "price": 1.2764, "kind": "high", "label": "LH1"}],
+    "zone": {"kind": "supply", "from_price": 1.2602, "to_price": 1.2606,
+             "time": 1736121600, "swing_time": 1736121600, "swing_price": 1.2606},
     "swings": [{"time": 1735761600, "price": 1.2844, "kind": "high", "label": "HH"}],
     "bos": {"direction": "down", "time": 1736172000, "price": 1.2496,
             "swing_time": 1736067600, "swing_price": 1.2496},
@@ -137,7 +192,7 @@ Detects market structure from the bars and draws it (and returns it):
 | `insufficient_scope` (403) | key lacks `trades:read` |
 | `rate_limited` (429) | per-key rate limit hit (`Retry-After: 60`) |
 | `invalid_json` | body is not valid JSON |
-| `invalid_spec` | missing symbol, bad annotation, `stopLoss == entry`, equal trendline times, … |
+| `invalid_spec` | missing symbol, bad annotation, bad `style`, `stopLoss == entry`, equal trendline times, … |
 | `invalid_timeframe` | unknown timeframe |
 | `invalid_format` | `format` is neither `png` nor `json` |
 | `empty_bars` | no bars (inline empty, or none returned live) |
@@ -158,6 +213,7 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 ```
 
 Query params: `symbol` (required), `timeframe=H1`, `count=120`,
+`style=hark|classic` (default `hark`; invalid → `400 invalid_spec`),
 `auto=true` (default on GET; `auto=false` disables), `lookback`,
 `swingLabels=key|all|none`, `autoZone=true|false`, `format=png|json`,
 `title`, `width`, `height`, `isDemo`, `accountId`, `symbolId`,
@@ -176,5 +232,5 @@ jfx-chart --spec spec.json --bars bars.json --out chart.png
 object with a `bars` array: `{ "symbol": "EURUSD", "bars": [ … ] }`.
 Bars may also live in the spec's own `"bars"` field. The detected
 structure (`auto`) is printed as JSON to stdout. Specs mirror the POST
-body above (`symbol`, `timeframe`, `title`, `auto`, `swingLabels`,
-`autoZone`, `annotations`, `width`, `height`).
+body above (`symbol`, `timeframe`, `title`, `style`, `auto`,
+`swingLabels`, `autoZone`, `annotations`, `width`, `height`).

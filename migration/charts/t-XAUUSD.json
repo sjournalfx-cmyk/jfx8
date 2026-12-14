@@ -1,3 +1,16 @@
-{"symbol":"XAUUSD","timeframe":"H1","title":"XAUUSD H1 - lower high under 3747, BOS down (live, 2026-12-14)","auto":true,"annotations":[
-{"type":"zone","fromPrice":3716,"toPrice":3748,"label":"Supply","color":"#ef4444","opacity":0.16},
-{"type":"trade","side":"sell","entry":3712,"stopLoss":3750,"takeProfit":3636}]}
+{
+  "symbol": "XAUUSD",
+  "timeframe": "H1",
+  "title": "XAUUSD H1 - lower high under 3747, BOS down (live, 2026-12-14)",
+  "auto": true,
+  "annotations": [
+    {
+      "type": "trade",
+      "side": "sell",
+      "entry": 3712,
+      "stopLoss": 3750,
+      "takeProfit": 3636
+    }
+  ],
+  "style": "hark"
+}

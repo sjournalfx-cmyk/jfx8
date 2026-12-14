@@ -299,3 +299,125 @@ git add -f migration/charts/after-EURUSD.png migration/charts/after-XAUUSD.png
 (The `*.png` gitignore rule is bypassed with `-f` for the two
 force-added after-images, matching how the `before-*.png` pair is
 tracked.)
+
+## Hark-style port
+
+Ported `migration/charts/reference/hark_chart.py` (the script that made
+`reference/EURUSD-hark.png` / `reference/XAUUSD-hark.png`) into the Rust
+renderer as the new default style `"style": "hark"`; the previous
+renderer is kept verbatim as `"style": "classic"`. Scope stayed inside
+`rust/crates/jfx_chart`, `rust/crates/jfx_api/src/handlers/charts.rs`,
+their tests, `docs/CHARTS-API.md` and `migration/` — no new Vercel
+function, secrets, workflows, `MODEL`/`VARIANT` or trade/write
+endpoints touched.
+
+Changes (`jfx_chart` `src/lib.rs` / `src/render.rs`):
+
+1. **`ChartStyle` (`hark` default / `classic`)** — parsed from spec
+   `"style"` (POST body, CLI spec) and GET `?style=`; invalid values
+   are `400 invalid_spec`. `ChartSpec::effective_lookback` is 3 in hark
+   style regardless of timeframe (explicit `lookback` still wins);
+   classic keeps 5-on-H1 / 3-elsewhere.
+2. **Last 110 bars** — `render_with_detected` slices to the last 110
+   bars for detection and drawing in hark style (`count` still caps
+   loading in the handler). Hark canvas default is 1320×770 (the
+   reference figure size: 12×7in @110dpi); explicit `width`/`height`
+   are still honoured.
+3. **Hark detection** (`detect_hark`, tie-counting fractal swings,
+   lookback 3): lower highs by walking back from the newest swing high
+   keeping each older higher high, stop at 3 → `LH1..LH3` (mirrored
+   `HL1..HL3` when the valid higher-low tail wins / ties go to the
+   later newest point); BOS = newest swing low after `LH1` later
+   closed below (mirrored up); supply zone = body-top→high of the
+   `LH3` candle (demand mirrored). `Detected` gains `lower_highs`,
+   `higher_lows` and `zone` (classic `detect` populates them from its
+   trend/`auto_zone`), so `format=json` returns
+   `detected.lower_highs` / `detected.bos` / `detected.zone` plus
+   top-level `style` and `bars_shown` (`bars_used` remains the loaded
+   count).
+4. **Hark renderer** (`draw_hark`, classic `draw_classic` untouched):
+   reference palette (`#0d1117` bg, `#131a24` panel, `#222b38` grid,
+   `#c9d1d9` text, `#26a69a`/`#ef5350` candles); price axis right
+   hugging the plot; x-domain `-1 .. e+16` with `e = n+8` so the right
+   extension holds the labels; 5% price padding including trade
+   entry/SL/TP; bold title top-left, subtitle
+   `H1 - times UTC - Hark analysis, not advice` (the bitmap font has
+   no `·` glyph, so it renders as `-`); date ticks every 18 bars
+   `DD Mon HH:MM`; lavender (`#b39ddb`) trendline `LH1→LH3` extended
+   to `min(n+3, LH3+12)`; `LH1..3` bold orange tags only; orange
+   (`#ff9800`) dashed BOS segment swing→break+3 labelled
+   `BOS <price>`; supply zone alpha 0.18 from the `LH3` candle
+   (`Supply` label offset +3 bars so it clears the `LH3` tag in the
+   bitmap font); trade risk/reward boxes + lines `n-18..n+8` with
+   bordered chips `Entry X` / `SL X (N pips)` /
+   `TP X (N pips)  1:R.R` (`trade_label_texts_hark`: integer pips —
+   FX 0.0001, JPY 0.01, XAU 0.1, indices 1 — and one-decimal R). A
+   price-tick label that would fall under a trade chip is skipped
+   rather than half-covered (the mono bitmap chips are wider than
+   matplotlib's proportional text).
+
+Tests (`jfx_chart/tests/chart.rs` + lib unit tests; new):
+
+- `hark_detection_matches_python_on_live_eurusd`: last 110 bars of
+  `live-EURUSD.json` → LH prices `[1.085, 1.07958, 1.07905]`
+  (`LH1..LH3`), BOS `down` at `1.07757`, supply zone
+  `1.07857–1.07905`; serialized `lower_highs`/`bos`/`zone` keys.
+- `hark_detection_matches_python_on_live_xauusd`: LH
+  `[3831.66, 3747.71, 3716.18]`, BOS `3683.43`, supply
+  `3709.85–3716.18` (identical to the Python script's output).
+- `hark_render_uses_last_110_and_t_specs`: renders both `t-*.json`
+  specs (manual zones dropped, trade annotation kept) over the full
+  149-bar live files → 1320×770 PNGs, style `hark`, lookback 3.
+- `hark_trade_labels_integer_pips` (unit): EUR `22 pips`/`44 pips`/
+  `1:2.0R`, XAU `380`/`760`, JPY pip 0.01. Classic expectations in the
+  pre-existing tests were pinned with `"style": "classic"`.
+
+Test summary (in `rust/`):
+
+```text
+$ cargo test -p jfx_chart
+lib: 10 passed; tests/chart.rs: 12 passed (was 9 + 8; +5 new)
+
+$ cargo test -p jfx_api --test routes_charts
+8 passed
+
+$ cargo test --workspace
+passed=252 failed=0
+
+$ cargo clippy --workspace -- -D warnings
+Finished dev profile (exit 0; also clean with --all-targets for
+jfx_chart/jfx_api)
+
+$ npm run gate
+npm error Missing script: "gate" (still no such script in package.json)
+```
+
+CLI renders (specs `t-EURUSD.json` / `t-XAUUSD.json` with their manual
+zone annotations dropped — the hark supply zone replaces them — plus
+`"style": "hark"`):
+
+```bash
+# from rust/
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-EURUSD.json \
+  --bars ../migration/charts/live-EURUSD.json \
+  --out  ../migration/charts/port-EURUSD.png
+# ok, 91442 bytes, bars_used 149 (110 shown);
+# LH [1.085, 1.07958, 1.07905], BOS down 1.07757, zone supply 1.07857-1.07905
+
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-XAUUSD.json \
+  --bars ../migration/charts/live-XAUUSD.json \
+  --out  ../migration/charts/port-XAUUSD.png
+# ok, 94051 bytes, bars_used 149 (110 shown);
+# LH [3831.66, 3747.71, 3716.18], BOS down 3683.43, zone supply 3709.85-3716.18
+
+git add -f migration/charts/port-EURUSD.png migration/charts/port-XAUUSD.png
+```
+
+`port-*.png` were opened next to `reference/*-hark.png` and iterated
+(candle/trendline/BOS/zone/trade-box placement, chip labels, tick
+steps 0.0025 / 50, date ticks all match; remaining differences are the
+embedded mono bitmap font — wider title/chips, `-` for `·` — and one
+suppressed price-tick label per chart where a chip sits on it).
+

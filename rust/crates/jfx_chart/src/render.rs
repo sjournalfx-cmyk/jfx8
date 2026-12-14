@@ -4,8 +4,8 @@ use std::io::Write;
 
 use crate::font_data::{GLYPHS_BOLD, GLYPHS_REGULAR, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
 use crate::{
-    stack_label_rects, Annotation, ChartError, ChartPoint, Detected, LabelRect, LineStyle, Result,
-    ChartSpec, Bar,
+    stack_label_rects, Annotation, ChartError, ChartPoint, ChartStyle, Detected, LabelRect,
+    LineStyle, Result, ChartSpec, Bar,
 };
 
 const SS: i32 = 2; // supersampling factor
@@ -18,6 +18,16 @@ const DOWN: [u8; 3] = [239, 83, 80];
 const TEXT: [u8; 3] = [226, 232, 240];
 const MUTED: [u8; 3] = [148, 163, 184];
 const CHIP_BG: [u8; 3] = [31, 39, 53];
+// Hark reference palette (hark_chart.py): BG/PANEL/GRID/TXT + accents.
+const HARK_BG: [u8; 3] = [13, 17, 23]; // #0d1117
+const HARK_PANEL: [u8; 3] = [19, 26, 36]; // #131a24
+const HARK_GRID: [u8; 3] = [34, 43, 56]; // #222b38
+const HARK_TEXT: [u8; 3] = [201, 209, 217]; // #c9d1d9
+const HARK_MUTED: [u8; 3] = [139, 148, 158]; // #8b949e
+const HARK_LAVENDER: [u8; 3] = [179, 157, 219]; // #b39ddb
+const HARK_LH: [u8; 3] = [255, 183, 77]; // #ffb74d
+const HARK_BOS: [u8; 3] = [255, 152, 0]; // #ff9800
+const HARK_ENTRY: [u8; 3] = [100, 181, 246]; // #64b5f6
 
 fn parse_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
@@ -242,6 +252,17 @@ impl Canvas {
         );
     }
 
+    /// Hark-style chip: `bg` fill, 1px `fg` border, `fg` text (matplotlib
+    /// `bbox=dict(fc=BG, ec=c, lw=0.6, pad=2)`).
+    fn chip_bordered(&mut self, rect: &LabelRect, text: &str, fg: [u8; 3], bg: [u8; 3]) {
+        self.fill(rect.x, rect.y, rect.x1(), rect.y1(), bg);
+        self.line(rect.x, rect.y, rect.x1(), rect.y, fg, 1.0, LineStyle::Solid);
+        self.line(rect.x, rect.y1(), rect.x1(), rect.y1(), fg, 1.0, LineStyle::Solid);
+        self.line(rect.x, rect.y, rect.x, rect.y1(), fg, 1.0, LineStyle::Solid);
+        self.line(rect.x1(), rect.y, rect.x1(), rect.y1(), fg, 1.0, LineStyle::Solid);
+        self.text(rect.x + 3.0, rect.y + 2.0, text, 1, fg, false, Align::Left);
+    }
+
     fn to_rgb_rows(&self) -> Vec<u8> {
         // Box-downsample SSxSS -> final RGB rows (each row prefixed by 0).
         let fw = (self.w / SS).max(1);
@@ -401,6 +422,31 @@ fn nice_step(range: f64, target: f64) -> f64 {
     nice * mag
 }
 
+/// Hark price-tick step: 1/2/2.5/5/10 x power of ten nearest (log scale)
+/// to `range / target` (matches matplotlib's labels, e.g. 0.0025 / 50).
+fn nice_step_hark(range: f64, target: f64) -> f64 {
+    if range <= 0.0 || !range.is_finite() {
+        return 1.0;
+    }
+    let raw = range / target.max(1.0);
+    let mag = 10f64.powf(raw.log10().floor());
+    let norm = raw / mag;
+    let mut best = 10.0f64;
+    let mut best_d = f64::INFINITY;
+    for f in [1.0f64, 2.0, 2.5, 5.0, 10.0] {
+        let d = (norm.ln() - f.ln()).abs();
+        if d < best_d {
+            best_d = d;
+            best = f;
+        }
+    }
+    if best >= 10.0 {
+        mag * 10.0
+    } else {
+        best * mag
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clip_segment(
     x0: f64,
@@ -522,6 +568,14 @@ fn annotation_prices(annotations: &[Annotation]) -> Vec<f64> {
 }
 
 pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
+    if spec.style == ChartStyle::Hark {
+        draw_hark(spec, bars, detected)
+    } else {
+        draw_classic(spec, bars, detected)
+    }
+}
+
+fn draw_classic(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
     let width = spec.width.unwrap_or(crate::DEFAULT_WIDTH).clamp(400, 2400);
     let height = spec.height.unwrap_or(crate::DEFAULT_HEIGHT).clamp(300, 1600);
     let (fw, fh) = (width as i32, height as i32);
@@ -1201,6 +1255,489 @@ pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u
             }
         }
     }
+
+    let rows = canvas.to_rgb_rows();
+    encode_png(&rows, width, height)
+}
+
+/// Hark-style renderer: a faithful port of `hark_chart.py` (matplotlib)
+/// layout. `bars` is already the shown slice (last 110, see
+/// `render_with_detected`); the x domain runs `-1 .. e+16` where
+/// `e = n + 8`, so trade labels fit in the right extension and the price
+/// axis hugs the plot's right edge.
+fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
+    let width = spec
+        .width
+        .unwrap_or(1320)
+        .clamp(400, 2400);
+    let height = spec.height.unwrap_or(770).clamp(300, 1600);
+    let (fw, fh) = (width as i32, height as i32);
+    let mut canvas = Canvas::new(fw * SS, fh * SS, HARK_BG);
+    let n = bars.len();
+    if n == 0 {
+        return Err(ChartError::Render("no finite prices".into()));
+    }
+    let nf = n as f64;
+    let e_trade = nf + 8.0; // trade lines end (script: e = n + 8)
+    let domain = nf + 25.0; // xlim -1 .. e+16  =>  width n+25
+
+    // Price range: bars extended to include trade entry/SL/TP (script:
+    // lows = min(bar lows, tp), highs = max(bar highs, sl)), padded 5%.
+    let mut p_lo = f64::INFINITY;
+    let mut p_hi = f64::NEG_INFINITY;
+    for b in bars {
+        p_lo = p_lo.min(b.low);
+        p_hi = p_hi.max(b.high);
+    }
+    for a in &spec.annotations {
+        if let Annotation::Trade {
+            entry,
+            stop_loss,
+            take_profit,
+            ..
+        } = a
+        {
+            p_lo = p_lo.min(*entry).min(*stop_loss).min(*take_profit);
+            p_hi = p_hi.max(*entry).max(*stop_loss).max(*take_profit);
+        }
+    }
+    if !p_lo.is_finite() || !p_hi.is_finite() {
+        return Err(ChartError::Render("no finite prices".into()));
+    }
+    if (p_hi - p_lo).abs() < f64::EPSILON {
+        p_lo -= 0.5;
+        p_hi += 0.5;
+    }
+    let pad = (p_hi - p_lo) * 0.05;
+    p_lo -= pad;
+    p_hi += pad;
+
+    // Price ticks (matplotlib-like steps).
+    let step = nice_step_hark(p_hi - p_lo, 6.0);
+    let mut ticks: Vec<(f64, String)> = Vec::new();
+    let mut tick = (p_lo / step).ceil() * step;
+    while tick <= p_hi + step * 1e-9 {
+        ticks.push((tick, fmt_price(&spec.symbol, tick)));
+        tick += step;
+    }
+    let tick_w = ticks
+        .iter()
+        .map(|(_, l)| Canvas::text_width_final(l, 1))
+        .fold(0.0f64, f64::max);
+
+    let x0 = 12.0;
+    let margin_right = tick_w + 12.0; // price numbers hug the plot edge
+    let x1 = fw as f64 - margin_right;
+    let y0 = 58.0;
+    let y1 = fh as f64 - 32.0;
+
+    let x_for_index = |idx: f64| x0 + (idx + 1.0) / domain * (x1 - x0);
+    let y_for_price = |price: f64| {
+        y1 - (price - p_lo) / (p_hi - p_lo) * (y1 - y0)
+    };
+    let t_first = bars.first().map(|b| b.time).unwrap_or(0);
+    let t_last = bars.last().map(|b| b.time).unwrap_or(1);
+    let spacing = if n > 1 {
+        ((t_last - t_first) as f64 / (n - 1) as f64).max(1.0)
+    } else {
+        1.0
+    };
+    let index_for_time = |time: i64| -> f64 { (time - t_first) as f64 / spacing };
+    let index_of_time = |time: i64| -> Option<f64> {
+        bars.iter()
+            .position(|b| b.time == time)
+            .map(|i| i as f64)
+    };
+
+    // Plot background.
+    canvas.fill(x0, y0, x1, y1, HARK_PANEL);
+
+    // Title (bold, top-left) + subtitle (script fig.text, muted).
+    let symbol = if spec.symbol.trim().is_empty() {
+        "Chart"
+    } else {
+        spec.symbol.trim()
+    };
+    let title = match &spec.title {
+        Some(t) if !t.trim().is_empty() => {
+            let t = t.trim();
+            if t.to_ascii_uppercase()
+                .contains(&symbol.to_ascii_uppercase())
+            {
+                t.to_string()
+            } else {
+                format!("{t}  {symbol} {}", spec.timeframe)
+            }
+        }
+        _ => format!("{symbol} {}", spec.timeframe),
+    };
+    canvas.text(12.0, 8.0, &title, 2, HARK_TEXT, true, Align::Left);
+    let subtitle = format!(
+        "{} - times UTC - Hark analysis, not advice",
+        spec.timeframe.to_ascii_uppercase()
+    );
+    canvas.text(12.0, 40.0, &subtitle, 1, HARK_MUTED, false, Align::Left);
+
+    // Trade chip rects (precomputed so a price tick label that would be
+    // hidden under a chip is skipped instead of half-covered).
+    let sx_trade = x_for_index(n.saturating_sub(18) as f64);
+    let chip_rect_for = |text: &str, cy: f64| -> LabelRect {
+        let (w, h) = chip_size(text, 1);
+        let mut cx = x_for_index(e_trade + 0.5);
+        if cx + w > fw as f64 - 6.0 {
+            cx = (fw as f64 - 6.0 - w).max(sx_trade);
+        }
+        LabelRect {
+            x: cx,
+            y: (cy - h / 2.0).clamp(y0 + 1.0, (y1 - h).max(y0 + 1.0)),
+            w,
+            h,
+        }
+    };
+    let mut chip_rects: Vec<LabelRect> = Vec::new();
+    for a in &spec.annotations {
+        if let Annotation::Trade {
+            entry,
+            stop_loss,
+            take_profit,
+            label,
+            ..
+        } = a
+        {
+            let (entry_t, sl_t, tp_t) = crate::trade_label_texts_hark(
+                &spec.symbol,
+                *entry,
+                *stop_loss,
+                *take_profit,
+                label.as_deref(),
+            );
+            chip_rects.push(chip_rect_for(&entry_t, y_for_price(*entry)));
+            chip_rects.push(chip_rect_for(&sl_t, y_for_price(*stop_loss)));
+            chip_rects.push(chip_rect_for(&tp_t, y_for_price(*take_profit)));
+        }
+    }
+
+    // Grid: horizontal at price ticks, vertical every 18 bars.
+    for (tick, label) in &ticks {
+        let ty = y_for_price(*tick);
+        if ty > y0 && ty < y1 {
+            canvas.line(x0, ty, x1, ty, HARK_GRID, 1.0, LineStyle::Solid);
+            if spec.price_axis_right {
+                let label_rect = LabelRect {
+                    x: x1 + 6.0,
+                    y: ty - 7.0,
+                    w: Canvas::text_width_final(label, 1),
+                    h: 14.0,
+                };
+                if !chip_rects.iter().any(|r| label_rect.overlaps(r, 0.0)) {
+                    canvas.text(x1 + 6.0, ty - 7.0, label, 1, HARK_TEXT, false, Align::Left);
+                }
+            } else {
+                canvas.text(x0 - 6.0, ty - 7.0, label, 1, HARK_TEXT, false, Align::Right);
+            }
+        }
+    }
+    let x_tick_indices: Vec<usize> = (0..n).step_by(18).collect();
+    for &idx in &x_tick_indices {
+        let tx = x_for_index(idx as f64);
+        if tx >= x0 && tx <= x1 {
+            canvas.line(tx, y0, tx, y1, HARK_GRID, 1.0, LineStyle::Solid);
+        }
+    }
+
+    // Candles: wick line + 0.7-slot body.
+    let slot = (x1 - x0) / domain;
+    let body_half = (slot * 0.35).clamp(0.6, 12.0);
+    for (i, bar) in bars.iter().enumerate() {
+        let cx = x_for_index(i as f64);
+        let color = if bar.close >= bar.open { UP } else { DOWN };
+        canvas.line(
+            cx,
+            y_for_price(bar.high),
+            cx,
+            y_for_price(bar.low),
+            color,
+            1.0,
+            LineStyle::Solid,
+        );
+        let oy = y_for_price(bar.open);
+        let cy = y_for_price(bar.close);
+        let top = oy.min(cy);
+        let bot = (oy.max(cy) - top).max(1.2) + top;
+        canvas.fill(cx - body_half, top, cx + body_half, bot, color);
+    }
+
+    // Manual zones (under the auto overlays), as in the script order the
+    // zone patch is drawn after the candles.
+    for a in &spec.annotations {
+        if let Annotation::Zone {
+            from_price,
+            to_price,
+            from_time,
+            to_time,
+            color,
+            opacity,
+            ..
+        } = a
+        {
+            let zx0 = from_time
+                .map(|t| x_for_index(index_for_time(t)))
+                .unwrap_or(x0);
+            let zx1 = to_time
+                .map(|t| x_for_index(index_for_time(t)))
+                .unwrap_or(x1);
+            let (zx0, zx1) = (zx0.clamp(x0, x1), zx1.clamp(x0, x1));
+            let zy_top = y_for_price((*from_price).max(*to_price));
+            let zy_bot = y_for_price((*from_price).min(*to_price));
+            if zx1 > zx0 && zy_bot > zy_top {
+                canvas.fill_alpha(
+                    zx0,
+                    zy_top,
+                    zx1,
+                    zy_bot,
+                    col(color, DOWN),
+                    (*opacity).clamp(0.0, 1.0),
+                );
+            }
+        }
+    }
+
+    // Auto supply/demand zone: body-top->high (supply) / low->body-bottom
+    // (demand) of the LH3/HL3 candle, from that candle to n+5.5 (the
+    // script's Rectangle), label "Supply"/"Demand" just outside the zone.
+    if spec.auto_zone {
+        if let Some(z) = &detected.zone {
+            if let Some(idx) = index_of_time(z.time) {
+                let down = z.kind == "supply";
+                let c = if down { DOWN } else { UP };
+                let zx0 = x_for_index(idx - 0.5);
+                let zx1 = x_for_index(nf + 5.5).min(x1);
+                let zy_top = y_for_price(z.to_price.max(z.from_price));
+                let zy_bot = y_for_price(z.to_price.min(z.from_price));
+                if zy_bot > zy_top && zx1 > zx0 {
+                    canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, 0.18);
+                }
+                let label = if down { "Supply" } else { "Demand" };
+                // +3 bars (script: +1) so the label clears the LH3/HL3 tag
+                // in the wider bitmap font.
+                let lx = x_for_index(idx + 3.0);
+                if down {
+                    canvas.text(lx, zy_top - 16.0, label, 1, c, false, Align::Left);
+                } else {
+                    canvas.text(lx, zy_bot + 2.0, label, 1, c, false, Align::Left);
+                }
+            }
+        }
+    }
+
+    // Trendline LH1->LH3 (or HL1->HL3) extended to min(n+3, last+12),
+    // lavender, no end dots (script ax.plot).
+    if let Some(trend) = &detected.trend {
+        if trend.points.len() >= 2 {
+            let first = &trend.points[0];
+            let last = &trend.points[trend.points.len() - 1];
+            if let (Some(i0), Some(i1)) = (index_of_time(first.time), index_of_time(last.time))
+            {
+                let ax = x_for_index(i0);
+                let ay = y_for_price(first.price);
+                let bx = x_for_index(i1);
+                let by = y_for_price(last.price);
+                let xe_idx = (nf + 3.0).min(i1 + 12.0);
+                let ex = x_for_index(xe_idx);
+                let ey = if (bx - ax).abs() > f64::EPSILON {
+                    ay + (by - ay) / (bx - ax) * (ex - ax)
+                } else {
+                    by
+                };
+                if let Some((sx0, sy0, sx1, sy1)) =
+                    clip_segment(ax, ay, ex, ey, x0, y0, x1, y1)
+                {
+                    canvas.line(sx0, sy0, sx1, sy1, HARK_LAVENDER, 1.4, LineStyle::Solid);
+                }
+            }
+        }
+    }
+
+    // LH1..3 / HL1..3 tags only (script annotate, bold orange, offset 8pt).
+    let tag_seq: &[crate::Swing] = if detected.trend.as_ref().is_some_and(|t| t.direction == "up")
+    {
+        &detected.higher_lows
+    } else if !detected.lower_highs.is_empty() {
+        &detected.lower_highs
+    } else {
+        &detected.higher_lows
+    };
+    for swing in tag_seq {
+        if let Some(idx) = index_of_time(swing.time) {
+            let cx = x_for_index(idx);
+            let cy = y_for_price(swing.price);
+            if swing.kind == "high" {
+                canvas.text(cx, cy - 20.0, &swing.label, 1, HARK_LH, true, Align::Center);
+            } else {
+                canvas.text(cx, cy + 6.0, &swing.label, 1, HARK_LH, true, Align::Center);
+            }
+        }
+    }
+
+    // BOS: orange dashed segment swing -> break+3, label "BOS <price>".
+    if let Some(bos) = &detected.bos {
+        if let (Some(j), Some(k)) = (index_of_time(bos.swing_time), index_of_time(bos.time)) {
+            let by = y_for_price(bos.swing_price);
+            if by >= y0 && by <= y1 {
+                let bx0 = x_for_index(j);
+                let bx1 = x_for_index(k + 3.0).min(x1);
+                canvas.line(bx0, by, bx1, by, HARK_BOS, 1.4, LineStyle::Dashed);
+                let label = format!("BOS {}", fmt_price(&spec.symbol, bos.swing_price));
+                canvas.text(
+                    x_for_index(k + 3.5),
+                    by - 7.0,
+                    &label,
+                    1,
+                    HARK_BOS,
+                    false,
+                    Align::Left,
+                );
+            }
+        }
+    }
+
+    // Manual trendlines / hlines / markers (best-effort within the hark
+    // domain; trades are handled below).
+    for a in &spec.annotations {
+        match a {
+            Annotation::Trendline {
+                points,
+                extend,
+                color,
+                ..
+            } => {
+                let c = col(color, HARK_LAVENDER);
+                let (ax, ay) = (
+                    x_for_index(index_for_time(points[0].time)),
+                    y_for_price(points[0].price),
+                );
+                let (mut bx, mut by) = (
+                    x_for_index(index_for_time(points[1].time)),
+                    y_for_price(points[1].price),
+                );
+                if *extend && bx > ax && (bx - ax).abs() > f64::EPSILON {
+                    let slope = (by - ay) / (bx - ax);
+                    by = ay + slope * (x1 - ax);
+                    bx = x1;
+                }
+                if let Some((sx0, sy0, sx1, sy1)) =
+                    clip_segment(ax, ay, bx, by, x0, y0, x1, y1)
+                {
+                    canvas.line(sx0, sy0, sx1, sy1, c, 1.4, LineStyle::Solid);
+                }
+            }
+            Annotation::Hline {
+                price,
+                label,
+                color,
+                style,
+            } => {
+                let c = col(color, HARK_BOS);
+                let hy = y_for_price(*price);
+                if hy >= y0 && hy <= y1 {
+                    canvas.line(x0, hy, x1, hy, c, 1.2, *style);
+                }
+                let text = label
+                    .clone()
+                    .unwrap_or_else(|| fmt_price(&spec.symbol, *price));
+                let (w, h) = chip_size(&text, 1);
+                let mut rect = LabelRect {
+                    x: (fw as f64 - 6.0 - w).max(x0),
+                    y: hy - h / 2.0,
+                    w,
+                    h,
+                };
+                if rect.y < y0 {
+                    rect.y = y0 + 2.0;
+                }
+                if rect.y1() > y1 {
+                    rect.y = (y1 - h).max(y0 + 2.0);
+                }
+                canvas.chip_bordered(&rect, &text, c, HARK_BG);
+            }
+            Annotation::Marker {
+                time,
+                price,
+                text,
+                color,
+            } => {
+                let c = col(color, HARK_LH);
+                let mx = x_for_index(index_for_time(*time)).clamp(x0, x1);
+                let my = y_for_price(*price).clamp(y0, y1);
+                canvas.line(mx, my - 4.0, mx + 4.0, my, c, 1.6, LineStyle::Solid);
+                canvas.line(mx + 4.0, my, mx, my + 4.0, c, 1.6, LineStyle::Solid);
+                canvas.line(mx, my + 4.0, mx - 4.0, my, c, 1.6, LineStyle::Solid);
+                canvas.line(mx - 4.0, my, mx, my - 4.0, c, 1.6, LineStyle::Solid);
+                canvas.text(mx, (my - 20.0).max(y0), text, 1, c, true, Align::Center);
+            }
+            _ => {}
+        }
+    }
+
+    // Trades: boxes/lines from n-18 to n+8, bordered chips at the right end
+    // (script Rectangle/hlines/text with bbox). Pip counts are integers
+    // and R:R has one decimal.
+    let s_idx = n.saturating_sub(18) as f64;
+    let sx = x_for_index(s_idx);
+    let ex = x_for_index(e_trade);
+    for a in &spec.annotations {
+        if let Annotation::Trade {
+            entry,
+            stop_loss,
+            take_profit,
+            label,
+            ..
+        } = a
+        {
+            let ey = y_for_price(*entry);
+            let sy = y_for_price(*stop_loss);
+            let ty = y_for_price(*take_profit);
+            canvas.fill_alpha(sx, ey.min(sy), ex, ey.max(sy), DOWN, 0.15);
+            canvas.fill_alpha(sx, ey.min(ty), ex, ey.max(ty), UP, 0.13);
+            canvas.line(sx, ey, ex, ey, HARK_ENTRY, 1.2, LineStyle::Solid);
+            canvas.line(sx, sy, ex, sy, DOWN, 1.2, LineStyle::Dashed);
+            canvas.line(sx, ty, ex, ty, UP, 1.2, LineStyle::Dashed);
+            let (entry_t, sl_t, tp_t) =
+                crate::trade_label_texts_hark(&spec.symbol, *entry, *stop_loss, *take_profit, label.as_deref());
+            for (text, c, price_y) in [
+                (entry_t, HARK_ENTRY, ey),
+                (sl_t, DOWN, sy),
+                (tp_t, UP, ty),
+            ] {
+                let rect = chip_rect_for(&text, price_y);
+                canvas.chip_bordered(&rect, &text, c, HARK_BG);
+            }
+        }
+    }
+
+    // Date tick labels (every 18 bars, "DD Mon HH:MM" UTC).
+    for &idx in &x_tick_indices {
+        if let Some(bar) = bars.get(idx) {
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(bar.time, 0)
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+            let label = dt.format("%d %b %H:%M").to_string();
+            canvas.text(
+                x_for_index(idx as f64),
+                y1 + 8.0,
+                &label,
+                1,
+                HARK_TEXT,
+                false,
+                Align::Center,
+            );
+        }
+    }
+
+    // Plot spines in the grid colour.
+    canvas.line(x0, y0, x1, y0, HARK_GRID, 1.0, LineStyle::Solid);
+    canvas.line(x0, y1, x1, y1, HARK_GRID, 1.0, LineStyle::Solid);
+    canvas.line(x0, y0, x0, y1, HARK_GRID, 1.0, LineStyle::Solid);
+    canvas.line(x1, y0, x1, y1, HARK_GRID, 1.0, LineStyle::Solid);
 
     let rows = canvas.to_rgb_rows();
     encode_png(&rows, width, height)

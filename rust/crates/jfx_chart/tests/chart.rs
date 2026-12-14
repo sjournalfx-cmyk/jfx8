@@ -68,6 +68,7 @@ fn full_spec() -> ChartSpec {
         width: Some(1200),
         height: Some(800),
         price_axis_right: true,
+        style: jfx_chart::ChartStyle::Classic,
         auto: jfx_chart::AutoSpec::On { lookback: 3 },
         swing_labels: jfx_chart::SwingLabels::Key,
         auto_zone: true,
@@ -163,6 +164,7 @@ fn render_signature_and_left_axis() {
         symbol: "GBPUSD".to_string(),
         timeframe: "H1".to_string(),
         price_axis_right: false,
+        style: jfx_chart::ChartStyle::Classic,
         width: Some(900),
         height: Some(600),
         ..ChartSpec::default()
@@ -193,7 +195,7 @@ fn swing_labels_key_at_most_four() {
     let bars = fixture_bars();
     // Default H1 lookback (5) via a parsed spec, tags in "key" mode.
     let spec = ChartSpec::from_json_value(&serde_json::json!({
-        "symbol": "GBPUSD", "timeframe": "H1", "auto": true,
+        "symbol": "GBPUSD", "timeframe": "H1", "auto": true, "style": "classic",
         "swingLabels": "key"
     }))
     .expect("spec parses");
@@ -304,6 +306,125 @@ fn generated_label_text_is_plain_ascii() {
     }
     assert_eq!(jfx_chart::fmt_price("USDJPY", 151.2354), "151.235");
     assert_eq!(jfx_chart::fmt_price("XAUUSD", 3712.5), "3712.50");
+}
+
+fn live_bars(name: &str) -> Vec<Bar> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../migration/charts")
+        .join(name);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("live bars json");
+    let items = value["bars"].as_array().expect("bars array");
+    items
+        .iter()
+        .map(Bar::from_json_value)
+        .collect::<Result<_, _>>()
+        .expect("bars parse")
+}
+
+fn approx(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-9, "{a} != {b}");
+}
+
+#[test]
+fn hark_detection_matches_python_on_live_eurusd() {
+    let all = live_bars("live-EURUSD.json");
+    let bars = &all[all.len().saturating_sub(110)..];
+    assert_eq!(bars.len(), 110);
+    let detected = jfx_chart::detect_hark(bars, 3);
+    let lh: Vec<f64> = detected.lower_highs.iter().map(|s| s.price).collect();
+    assert_eq!(lh.len(), 3, "lower_highs: {:?}", detected.lower_highs);
+    approx(lh[0], 1.085);
+    approx(lh[1], 1.07958);
+    approx(lh[2], 1.07905);
+    let labels: Vec<&str> = detected
+        .lower_highs
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect();
+    assert_eq!(labels, ["LH1", "LH2", "LH3"]);
+    assert!(detected.higher_lows.is_empty());
+    let bos = detected.bos.clone().expect("BOS expected");
+    assert_eq!(bos.direction, "down");
+    approx(bos.price, 1.07757);
+    let zone = detected.zone.clone().expect("zone expected");
+    assert_eq!(zone.kind, "supply");
+    // LH3 candle body-top -> high.
+    approx(zone.to_price, 1.07905);
+    approx(zone.from_price, 1.07857);
+    assert_eq!(detected.auto_zone, detected.zone);
+    // Serialized shape: lower_highs / bos / zone keys.
+    let v = serde_json::to_value(&detected).expect("serialize");
+    assert_eq!(v["lower_highs"][0]["price"].as_f64().map(|p| (p * 1e5).round() / 1e5), Some(1.085));
+    assert_eq!(v["lower_highs"].as_array().unwrap().len(), 3);
+    assert!((v["bos"]["price"].as_f64().unwrap() - 1.07757).abs() < 1e-9);
+    assert_eq!(v["zone"]["kind"], "supply");
+}
+
+#[test]
+fn hark_detection_matches_python_on_live_xauusd() {
+    let all = live_bars("live-XAUUSD.json");
+    let bars = &all[all.len().saturating_sub(110)..];
+    assert_eq!(bars.len(), 110);
+    let detected = jfx_chart::detect_hark(bars, 3);
+    let lh: Vec<f64> = detected.lower_highs.iter().map(|s| s.price).collect();
+    assert_eq!(lh.len(), 3, "lower_highs: {:?}", detected.lower_highs);
+    approx(lh[0], 3831.66);
+    approx(lh[1], 3747.71);
+    approx(lh[2], 3716.18);
+    let bos = detected.bos.clone().expect("BOS expected");
+    assert_eq!(bos.direction, "down");
+    approx(bos.price, 3683.43);
+    let zone = detected.zone.clone().expect("zone expected");
+    assert_eq!(zone.kind, "supply");
+    approx(zone.to_price, 3716.18);
+    approx(zone.from_price, 3709.85); // LH3 body top (open 3709.85 > close)
+    let v = serde_json::to_value(&detected).expect("serialize");
+    assert_eq!(v["lower_highs"].as_array().unwrap().len(), 3);
+    assert!((v["bos"]["price"].as_f64().unwrap() - 3683.43).abs() < 1e-9);
+    assert_eq!(v["zone"]["kind"], "supply");
+}
+
+#[test]
+fn hark_render_uses_last_110_and_t_specs() {
+    for (bars_file, spec_file, lh0) in [
+        ("live-EURUSD.json", "t-EURUSD.json", 1.085),
+        ("live-XAUUSD.json", "t-XAUUSD.json", 3831.66),
+    ] {
+        let bars = live_bars(bars_file);
+        assert!(bars.len() > 110, "fixture should exceed shown bars");
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../migration/charts")
+            .join(spec_file);
+        let spec_raw = std::fs::read_to_string(&spec_path).expect("t-spec");
+        let spec_value: serde_json::Value = serde_json::from_str(&spec_raw).expect("spec json");
+        // Manual zones were dropped: only the trade annotation remains.
+        let anns = spec_value["annotations"].as_array().expect("annotations");
+        assert!(anns.iter().all(|a| a["type"] != "zone"), "{spec_file}");
+        let spec = ChartSpec::from_json_value(&spec_value).expect("spec parses");
+        assert_eq!(spec.style, jfx_chart::ChartStyle::Hark);
+        assert_eq!(spec.effective_lookback(), 3);
+        let (png, detected) = jfx_chart::render_with_detected(&spec, &bars).expect("hark render");
+        // Hark default canvas matches the reference script size.
+        assert_eq!(png_dims(&png), (1320, 770), "{spec_file}");
+        assert!(png.len() > 3000);
+        approx(detected.lower_highs[0].price, lh0);
+        assert_eq!(detected.bos.as_ref().unwrap().direction, "down");
+        assert!(detected.zone.is_some());
+    }
+}
+
+#[test]
+fn classic_style_is_unchanged_default_lookback() {
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "EURUSD", "timeframe": "H1", "auto": true, "style": "classic"
+    }))
+    .expect("classic spec");
+    assert_eq!(spec.style, jfx_chart::ChartStyle::Classic);
+    assert_eq!(spec.effective_lookback(), 5);
+    let bad = ChartSpec::from_json_value(&serde_json::json!({"style": "nope"}));
+    assert!(bad.is_err(), "bad style must be rejected: {bad:?}");
 }
 
 #[test]

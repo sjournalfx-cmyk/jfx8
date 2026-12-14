@@ -302,6 +302,13 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
             Err(e) => return Err(bad_request(e.code(), &e.to_string())),
         },
     };
+    let style = match get("style") {
+        None => jfx_chart::ChartStyle::Hark,
+        Some(v) => match jfx_chart::ChartStyle::parse(&v) {
+            Ok(s) => s,
+            Err(e) => return Err(bad_request(e.code(), &e.to_string())),
+        },
+    };
     let auto_zone = match get("autoZone").or_else(|| get("auto_zone")) {
         None => true,
         Some(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -324,6 +331,7 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
         price_axis_right: !get("axis")
             .or_else(|| get("priceAxis"))
             .is_some_and(|v| v.eq_ignore_ascii_case("left")),
+        style,
         auto: if auto_on {
             // 0 = timeframe default (5 on H1, else 3), resolved at render.
             jfx_chart::AutoSpec::On {
@@ -590,6 +598,12 @@ async fn render_inner(
         }
     };
     let bars_used = jfx_chart::normalise_bars(&bars).len();
+    // Hark style shows only the last 110 bars (count still caps loading).
+    let bars_shown = if spec.style == jfx_chart::ChartStyle::Hark {
+        bars_used.min(jfx_chart::HARK_SHOWN_BARS)
+    } else {
+        bars_used
+    };
     charts_audit(state, key_id.as_deref(), Some(&user_id), 200, start_ms, headers).await;
 
     if parsed.format_json {
@@ -599,7 +613,9 @@ async fn render_inner(
                 "ok": true,
                 "symbol": spec.symbol,
                 "timeframe": timeframe,
+                "style": spec.style.as_str(),
                 "bars_used": bars_used,
+                "bars_shown": bars_shown,
                 "detected": detected,
                 "image_base64": base64_encode(&png),
             }),

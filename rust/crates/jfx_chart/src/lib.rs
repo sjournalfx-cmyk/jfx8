@@ -8,6 +8,13 @@
 //! a trendline through the last 2-3 lower highs / higher lows; the detected
 //! structure is returned alongside the PNG bytes.
 //!
+//! The default style (`"style": "hark"`) is a port of
+//! `migration/charts/reference/hark_chart.py`: only the last 110 bars are
+//! shown, fractal lookback 3, `LH1..3`/`HL1..3` labels only, a lavender
+//! trendline, an orange dashed BOS segment, a supply/demand zone and trade
+//! boxes over the last stretch. `"style": "classic"` keeps the previous
+//! renderer unchanged.
+//!
 //! No system fonts and no native libraries: glyphs are an embedded bitmap
 //! font (`font_data`, extracted offline from DejaVu Sans Mono) rasterised
 //! into a 2x supersampled RGB buffer, downsampled and PNG-encoded in pure
@@ -135,6 +142,70 @@ pub fn trade_label_texts(
         ),
         format!(
             "TP {} ({reward_pips:.1} pips)  1:{rr:.2}R",
+            fmt_price(symbol, take_profit)
+        ),
+    )
+}
+
+/// Renderer style: `"hark"` (default, port of
+/// `migration/charts/reference/hark_chart.py`) or `"classic"` (previous
+/// renderer, kept unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartStyle {
+    /// Hark-style default: last 110 bars, lookback 3, LH/HL1..3 trendline,
+    /// BOS segment, supply/demand zone and trade boxes as in the reference.
+    #[default]
+    Hark,
+    /// Previous renderer (all bars, timeframe lookback, classic overlays).
+    Classic,
+}
+
+impl ChartStyle {
+    /// Parse `"hark" | "classic"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hark" => Ok(Self::Hark),
+            "classic" => Ok(Self::Classic),
+            other => Err(ChartError::InvalidSpec(format!(
+                "style must be \"hark\"|\"classic\", got '{other}'"
+            ))),
+        }
+    }
+
+    /// Wire value (`"hark"` / `"classic"`).
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hark => "hark",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+/// Hark trade labels: same texts as [`trade_label_texts`] but pip counts are
+/// integers and R:R has one decimal, exactly as the reference script prints
+/// (`SL 1.07970 (22 pips)`, `TP 1.07310 (44 pips)  1:2.0R`).
+#[must_use]
+pub fn trade_label_texts_hark(
+    symbol: &str,
+    entry: f64,
+    stop_loss: f64,
+    take_profit: f64,
+    prefix: Option<&str>,
+) -> (String, String, String) {
+    let risk_pips = pips_between(symbol, entry, stop_loss).round();
+    let reward_pips = pips_between(symbol, entry, take_profit).round();
+    let rr = reward_risk(entry, stop_loss, take_profit);
+    let pfx = prefix.map(|p| format!("{} ", p.trim())).unwrap_or_default();
+    (
+        format!("{pfx}Entry {}", fmt_price(symbol, entry)),
+        format!(
+            "SL {} ({risk_pips:.0} pips)",
+            fmt_price(symbol, stop_loss)
+        ),
+        format!(
+            "TP {} ({reward_pips:.0} pips)  1:{rr:.1}R",
             fmt_price(symbol, take_profit)
         ),
     )
@@ -934,6 +1005,10 @@ pub struct ChartSpec {
     /// Price axis side: `true` = right (default), `false` = left.
     #[serde(default = "default_true")]
     pub price_axis_right: bool,
+    /// Renderer style (`"hark"` default, `"classic"` legacy).
+    /// JSON: `"style"`.
+    #[serde(default)]
+    pub style: ChartStyle,
     /// Auto structure detection.
     #[serde(default)]
     pub auto: AutoSpec,
@@ -974,6 +1049,7 @@ impl Default for ChartSpec {
             width: None,
             height: None,
             price_axis_right: true,
+            style: ChartStyle::Hark,
             auto: AutoSpec::Off,
             swing_labels: SwingLabels::Key,
             auto_zone: true,
@@ -1055,6 +1131,13 @@ impl ChartSpec {
                 ChartError::InvalidSpec("autoZone must be a boolean".into())
             })?,
         };
+        let style = match value.get("style") {
+            None | Some(Value::Null) => ChartStyle::Hark,
+            Some(v) => ChartStyle::parse(
+                v.as_str()
+                    .ok_or_else(|| ChartError::InvalidSpec("style must be a string".into()))?,
+            )?,
+        };
         let bars = match value.get("bars") {
             Some(Value::Array(items)) => Some(
                 items
@@ -1083,6 +1166,7 @@ impl ChartSpec {
                     .get("price_axis_right")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+            style,
             auto,
             swing_labels,
             auto_zone,
@@ -1093,7 +1177,8 @@ impl ChartSpec {
     }
 
     /// Effective fractal lookback (spec override > explicit auto lookback >
-    /// timeframe default: 5 on H1, else 3).
+    /// style default: hark always 3, classic timeframe default 5 on H1,
+    /// else 3).
     #[must_use]
     pub fn effective_lookback(&self) -> usize {
         if let Some(n) = self.lookback {
@@ -1101,7 +1186,11 @@ impl ChartSpec {
         }
         match self.auto {
             AutoSpec::On { lookback: 0 } | AutoSpec::Off => {
-                default_lookback_for_timeframe(&self.timeframe)
+                if self.style == ChartStyle::Hark {
+                    DEFAULT_LOOKBACK
+                } else {
+                    default_lookback_for_timeframe(&self.timeframe)
+                }
             }
             AutoSpec::On { lookback } => lookback.clamp(1, 10),
         }
@@ -1187,6 +1276,19 @@ pub struct Detected {
     pub trend: Option<TrendDetected>,
     /// Auto supply/demand zone from the last trend swing candle, if any.
     pub auto_zone: Option<AutoZone>,
+    /// Hark lower highs (`LH1`..`LH3`, chronological) when the hark
+    /// structure is down; empty in classic mode without a downtrend and
+    /// whenever the hark structure is up. Serialized as `lower_highs`.
+    #[serde(default)]
+    pub lower_highs: Vec<Swing>,
+    /// Hark higher lows (`HL1`..`HL3`, chronological) when the hark
+    /// structure is up; empty otherwise. Serialized as `higher_lows`.
+    #[serde(default)]
+    pub higher_lows: Vec<Swing>,
+    /// Hark supply/demand zone (same value as `auto_zone` in hark mode).
+    /// Serialized as `zone`.
+    #[serde(default)]
+    pub zone: Option<AutoZone>,
 }
 
 /// The swings that matter for labelling (`swingLabels: "key"`): the last 3
@@ -1622,11 +1724,312 @@ pub fn detect(bars: &[Bar], lookback: usize) -> Detected {
     let bos = detect_bos(bars, lookback);
     let trend = detect_trend(bars, lookback);
     let auto_zone = detect_auto_zone(bars, &swings, &bos, &trend);
+    // Classic mode: expose the trend tail under the hark JSON names too.
+    let (lower_highs, higher_lows) = match &trend {
+        Some(t) if t.direction == "down" => {
+            let v: Vec<Swing> = t
+                .points
+                .iter()
+                .enumerate()
+                .filter_map(|(k, p)| {
+                    swings
+                        .iter()
+                        .find(|s| s.time == p.time && (s.price - p.price).abs() < 1e-12)
+                        .map(|s| {
+                            let mut s = s.clone();
+                            s.label = format!("LH{}", k + 1);
+                            s
+                        })
+                })
+                .collect();
+            (v, Vec::new())
+        }
+        Some(t) => {
+            let v: Vec<Swing> = t
+                .points
+                .iter()
+                .enumerate()
+                .filter_map(|(k, p)| {
+                    swings
+                        .iter()
+                        .find(|s| s.time == p.time && (s.price - p.price).abs() < 1e-12)
+                        .map(|s| {
+                            let mut s = s.clone();
+                            s.label = format!("HL{}", k + 1);
+                            s
+                        })
+                })
+                .collect();
+            (Vec::new(), v)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let zone = auto_zone.clone();
     Detected {
         swings,
         bos,
         trend,
         auto_zone,
+        lower_highs,
+        higher_lows,
+        zone,
+    }
+}
+
+/// Bars shown in hark style (the reference script's `n_show`).
+pub const HARK_SHOWN_BARS: usize = 110;
+/// Fractal lookback used by the hark script.
+pub const HARK_LOOKBACK: usize = 3;
+
+/// Hark swing indices: a bar whose high equals the window maximum (ties
+/// included, as in the Python `swings`), likewise for lows.
+fn hark_swing_indices(bars: &[Bar], lookback: usize) -> (Vec<usize>, Vec<usize>) {
+    let lb = lookback.clamp(1, 10);
+    let mut hs = Vec::new();
+    let mut ls = Vec::new();
+    if bars.len() <= 2 * lb {
+        return (hs, ls);
+    }
+    for i in lb..bars.len() - lb {
+        let w = &bars[i - lb..=i + lb];
+        if w.iter().any(|b| b.high > bars[i].high) {
+            // not a swing high
+        } else {
+            hs.push(i);
+        }
+        if w.iter().any(|b| b.low < bars[i].low) {
+            // not a swing low
+        } else {
+            ls.push(i);
+        }
+    }
+    (hs, ls)
+}
+
+/// Python `lower_highs`: walk back from the newest swing high, keep each
+/// older high that is higher than the last kept one, stop at 3.
+fn hark_lower_high_indices(bars: &[Bar], hs: &[usize]) -> Vec<usize> {
+    let mut seq: Vec<usize> = Vec::new();
+    for &i in hs.iter().rev() {
+        if seq.is_empty() || bars[i].high > bars[seq[seq.len() - 1]].high {
+            seq.push(i);
+        }
+        if seq.len() == 3 {
+            break;
+        }
+    }
+    seq.reverse();
+    seq
+}
+
+/// Mirror of [`hark_lower_high_indices`] for higher lows.
+fn hark_higher_low_indices(bars: &[Bar], ls: &[usize]) -> Vec<usize> {
+    let mut seq: Vec<usize> = Vec::new();
+    for &i in ls.iter().rev() {
+        if seq.is_empty() || bars[i].low < bars[seq[seq.len() - 1]].low {
+            seq.push(i);
+        }
+        if seq.len() == 3 {
+            break;
+        }
+    }
+    seq.reverse();
+    seq
+}
+
+/// Hark structure detection (reference script algorithm) on the last
+/// [`HARK_SHOWN_BARS`] bars (slicing is idempotent when already sliced).
+/// `lookback` is the fractal lookback (3 in the script; the caller passes
+/// the spec's effective lookback).
+#[must_use]
+pub fn detect_hark(bars_in: &[Bar], lookback: usize) -> Detected {
+    let start = bars_in.len().saturating_sub(HARK_SHOWN_BARS);
+    let bars = &bars_in[start..];
+    let lb = lookback.clamp(1, 10);
+    let (hs, ls) = hark_swing_indices(bars, lb);
+
+    // Swing list (time order) with classic HH/HL/LH/LL/EQH/EQL labels.
+    let mut swings: Vec<Swing> = Vec::new();
+    {
+        let mut last_high: Option<f64> = None;
+        let mut last_low: Option<f64> = None;
+        let mut hi = 0usize;
+        let mut li = 0usize;
+        while hi < hs.len() || li < ls.len() {
+            let take_high = li >= ls.len()
+                || (hi < hs.len() && (li >= ls.len() || hs[hi] <= ls[li]));
+            if take_high {
+                let i = hs[hi];
+                hi += 1;
+                let label = match last_high {
+                    None => "HH",
+                    Some(p) if bars[i].high > p => "HH",
+                    Some(p) if bars[i].high < p => "LH",
+                    Some(_) => "EQH",
+                };
+                last_high = Some(bars[i].high);
+                swings.push(Swing {
+                    time: bars[i].time,
+                    price: bars[i].high,
+                    kind: "high".to_string(),
+                    label: label.to_string(),
+                });
+            } else {
+                let i = ls[li];
+                li += 1;
+                let label = match last_low {
+                    None => "LL",
+                    Some(p) if bars[i].low < p => "LL",
+                    Some(p) if bars[i].low > p => "HL",
+                    Some(_) => "EQL",
+                };
+                last_low = Some(bars[i].low);
+                swings.push(Swing {
+                    time: bars[i].time,
+                    price: bars[i].low,
+                    kind: "low".to_string(),
+                    label: label.to_string(),
+                });
+            }
+        }
+    }
+
+    let lh_idx = hark_lower_high_indices(bars, &hs);
+    let hl_idx = hark_higher_low_indices(bars, &ls);
+
+    // Direction: the valid (>=2) monotonic tail wins; on a tie the tail
+    // whose newest point is later (mirrors "newest swing structure").
+    let down: Option<bool> = if lh_idx.len() >= 2 && hl_idx.len() >= 2 {
+        if lh_idx.len() != hl_idx.len() {
+            Some(lh_idx.len() > hl_idx.len())
+        } else {
+            Some(
+                lh_idx[lh_idx.len() - 1]
+                    >= hl_idx[hl_idx.len() - 1],
+            )
+        }
+    } else if lh_idx.len() >= 2 {
+        Some(true)
+    } else if hl_idx.len() >= 2 {
+        Some(false)
+    } else {
+        None
+    };
+
+    let to_swings = |indices: &[usize], kind: &str, prefix: &str| -> Vec<Swing> {
+        indices
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| Swing {
+                time: bars[i].time,
+                price: if kind == "high" { bars[i].high } else { bars[i].low },
+                kind: kind.to_string(),
+                label: format!("{prefix}{}", k + 1),
+            })
+            .collect()
+    };
+
+    let (lower_highs, higher_lows, trend, bos, zone) = match down {
+        Some(true) => {
+            let lhs = to_swings(&lh_idx, "high", "LH");
+            let trend = Some(TrendDetected {
+                direction: "down".to_string(),
+                points: lhs
+                    .iter()
+                    .map(|s| ChartPoint { time: s.time, price: s.price })
+                    .collect(),
+            });
+            // BOS: newest swing low after LH1 that a later close broke.
+            let mut bos = None;
+            if let Some(&first) = lh_idx.first() {
+                for &j in ls.iter().rev() {
+                    if j < first {
+                        break;
+                    }
+                    if let Some(k) = (j + 1..bars.len()).find(|&k| bars[k].close < bars[j].low)
+                    {
+                        bos = Some(Bos {
+                            direction: "down".to_string(),
+                            time: bars[k].time,
+                            price: bars[j].low,
+                            swing_time: bars[j].time,
+                            swing_price: bars[j].low,
+                        });
+                        break;
+                    }
+                }
+            }
+            let zone = lh_idx.last().map(|&i| {
+                let b = &bars[i];
+                AutoZone {
+                    kind: "supply".to_string(),
+                    from_price: b.open.max(b.close),
+                    to_price: b.high,
+                    time: b.time,
+                    swing_time: b.time,
+                    swing_price: b.high,
+                }
+            });
+            (lhs, Vec::new(), trend, bos, zone)
+        }
+        Some(false) => {
+            let hls = to_swings(&hl_idx, "low", "HL");
+            let trend = Some(TrendDetected {
+                direction: "up".to_string(),
+                points: hls
+                    .iter()
+                    .map(|s| ChartPoint { time: s.time, price: s.price })
+                    .collect(),
+            });
+            let mut bos = None;
+            if let Some(&first) = hl_idx.first() {
+                for &j in hs.iter().rev() {
+                    if j < first {
+                        break;
+                    }
+                    if let Some(k) = (j + 1..bars.len()).find(|&k| bars[k].close > bars[j].high)
+                    {
+                        bos = Some(Bos {
+                            direction: "up".to_string(),
+                            time: bars[k].time,
+                            price: bars[j].high,
+                            swing_time: bars[j].time,
+                            swing_price: bars[j].high,
+                        });
+                        break;
+                    }
+                }
+            }
+            let zone = hl_idx.last().map(|&i| {
+                let b = &bars[i];
+                AutoZone {
+                    kind: "demand".to_string(),
+                    from_price: b.low,
+                    to_price: b.open.min(b.close),
+                    time: b.time,
+                    swing_time: b.time,
+                    swing_price: b.low,
+                }
+            });
+            (Vec::new(), hls, trend, bos, zone)
+        }
+        None => (
+            to_swings(&lh_idx, "high", "LH"),
+            to_swings(&hl_idx, "low", "HL"),
+            None,
+            None,
+            None,
+        ),
+    };
+
+    Detected {
+        swings,
+        bos,
+        trend,
+        auto_zone: zone.clone(),
+        lower_highs,
+        higher_lows,
+        zone,
     }
 }
 
@@ -1637,12 +2040,22 @@ pub fn render(spec: &ChartSpec, bars: &[Bar]) -> Result<Vec<u8>> {
 
 /// Render a chart, returning PNG bytes plus everything `auto` detected
 /// (computed even when `auto` is off; only drawn when enabled).
+/// In hark style only the last [`HARK_SHOWN_BARS`] bars are detected/drawn
+/// (the caller/`count` still caps how many bars are loaded).
 pub fn render_with_detected(spec: &ChartSpec, bars: &[Bar]) -> Result<(Vec<u8>, Detected)> {
     let bars = normalise_bars(bars);
     validate(spec, &bars)?;
-    let detected = detect(&bars, spec.effective_lookback());
-    let png = render::draw(spec, &bars, &detected)?;
-    Ok((png, detected))
+    if spec.style == ChartStyle::Hark {
+        let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
+        let shown = &bars[start..];
+        let detected = detect_hark(shown, spec.effective_lookback());
+        let png = render::draw(spec, shown, &detected)?;
+        Ok((png, detected))
+    } else {
+        let detected = detect(&bars, spec.effective_lookback());
+        let png = render::draw(spec, &bars, &detected)?;
+        Ok((png, detected))
+    }
 }
 
 /// Risk:reward ratio of a trade plan (`|tp-entry| / |entry-sl|`).
@@ -1791,13 +2204,23 @@ mod tests {
     #[test]
     fn swing_labels_and_auto_zone_parsing() {
         let spec = ChartSpec::from_json_value(&json!({
-            "symbol": "EURUSD", "timeframe": "H1", "auto": true,
+            "symbol": "EURUSD", "timeframe": "H1", "auto": true, "style": "classic",
             "swingLabels": "all", "autoZone": false
         }))
         .expect("parse");
         assert_eq!(spec.swing_labels, SwingLabels::All);
         assert!(!spec.auto_zone);
-        assert_eq!(spec.effective_lookback(), 5, "H1 auto default is 5");
+        assert_eq!(spec.style, ChartStyle::Classic);
+        assert_eq!(spec.effective_lookback(), 5, "classic H1 auto default is 5");
+        // Default style is hark (lookback 3 even on H1); bad style rejected.
+        let hark = ChartSpec::from_json_value(&json!({
+            "symbol": "EURUSD", "timeframe": "H1", "auto": true
+        }))
+        .expect("parse hark");
+        assert_eq!(hark.style, ChartStyle::Hark);
+        assert_eq!(hark.effective_lookback(), 3, "hark lookback is 3");
+        let bad_style = ChartSpec::from_json_value(&json!({"style": "fancy"}));
+        assert!(matches!(bad_style, Err(ChartError::InvalidSpec(_))), "{bad_style:?}");
         let spec2 = ChartSpec::from_json_value(&json!({
             "symbol": "EURUSD", "timeframe": "M15", "auto": true
         }))
@@ -1834,6 +2257,19 @@ mod tests {
         let (_, xsl, xtp) = trade_label_texts("XAUUSD", 3712.0, 3750.0, 3636.0, None);
         assert_eq!(xsl, "SL 3750.00 (380.0 pips)");
         assert_eq!(xtp, "TP 3636.00 (760.0 pips)  1:2.00R");
+    }
+
+    #[test]
+    fn hark_trade_labels_integer_pips() {
+        let (entry, sl, tp) = trade_label_texts_hark("EURUSD", 1.0775, 1.0797, 1.0731, None);
+        assert_eq!(entry, "Entry 1.07750");
+        assert_eq!(sl, "SL 1.07970 (22 pips)");
+        assert_eq!(tp, "TP 1.07310 (44 pips)  1:2.0R");
+        let (_, xsl, xtp) = trade_label_texts_hark("XAUUSD", 3712.0, 3750.0, 3636.0, None);
+        assert_eq!(xsl, "SL 3750.00 (380 pips)");
+        assert_eq!(xtp, "TP 3636.00 (760 pips)  1:2.0R");
+        let (_, jsl, _) = trade_label_texts_hark("USDJPY", 151.0, 151.22, 150.78, None);
+        assert_eq!(jsl, "SL 151.220 (22 pips)");
     }
 
     #[test]
