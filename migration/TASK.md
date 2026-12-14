@@ -8,7 +8,7 @@ PR #3 was merged into main as `454c0ad`, then reverted on main by `b0f892b` (nes
 ## Do exactly this
 1. `git fetch --unshallow origin || git fetch origin` then `git fetch origin main`.
 2. `git merge -s ours origin/main -m "Merge main into rust-migration (supersede revert b0f892b) for re-merge"`
-3. Check: `git diff e5002cb HEAD --stat` must be EMPTY (tree unchanged). If not empty, stop and report.
+3. Check: `git diff e5002cb HEAD --stat` must show ONLY `migration/TASK.md` (no source change). If not empty, stop and report.
 4. Run `cd rust && cargo test --workspace` and `npx vitest run` (just report counts; do not fix anything).
 5. `git -c user.name=opencode-bot -c user.email=228001403+sjournalfx-cmyk@users.noreply.github.com push origin HEAD:rust-migration` (the merge commit must be pushed by you; the workflow's own commit step will see no changes).
 
