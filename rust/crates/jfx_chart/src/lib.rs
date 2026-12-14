@@ -20,8 +20,15 @@
 //! into a 2x supersampled RGB buffer, downsampled and PNG-encoded in pure
 //! Rust (`flate2`).
 
+mod analysis;
 mod font_data;
 mod render;
+
+pub use analysis::{
+    analyse_bars, analyse_spec, classify_breaks, find_fvgs, format_bar_time, pick_order_block,
+    Analysis, AnalysisMethod, AnalysedObject, ExplainedTrade, Fvg, OrderBlockPick,
+    StructureEvent,
+};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -1123,6 +1130,11 @@ pub struct ChartSpec {
     /// JSON: `"style"`.
     #[serde(default)]
     pub style: ChartStyle,
+    /// Explained-analysis method: `"price_action"`, `"smc"`, or absent
+    /// (default = legacy `smc_lite` overlays, behaviour unchanged).
+    /// JSON: `"method"`.
+    #[serde(default)]
+    pub method: AnalysisMethod,
     /// Auto structure detection.
     #[serde(default)]
     pub auto: AutoSpec,
@@ -1164,6 +1176,7 @@ impl Default for ChartSpec {
             height: None,
             price_axis_right: true,
             style: ChartStyle::Hark,
+            method: AnalysisMethod::SmcLite,
             auto: AutoSpec::Off,
             swing_labels: SwingLabels::Key,
             auto_zone: true,
@@ -1252,6 +1265,14 @@ impl ChartSpec {
                     .ok_or_else(|| ChartError::InvalidSpec("style must be a string".into()))?,
             )?,
         };
+        let method = match value.get("method") {
+            None | Some(Value::Null) => AnalysisMethod::SmcLite,
+            Some(v) => AnalysisMethod::parse(
+                v.as_str()
+                    .ok_or_else(|| ChartError::InvalidSpec("method must be a string".into()))?,
+            )
+            .map_err(ChartError::InvalidSpec)?,
+        };
         let bars = match value.get("bars") {
             Some(Value::Array(items)) => Some(
                 items
@@ -1281,6 +1302,7 @@ impl ChartSpec {
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             style,
+            method,
             auto,
             swing_labels,
             auto_zone,
@@ -2152,24 +2174,74 @@ pub fn render(spec: &ChartSpec, bars: &[Bar]) -> Result<Vec<u8>> {
     Ok(render_with_detected(spec, bars)?.0)
 }
 
+/// Spec clone for drawing an explained method: injects the analysed trade
+/// plan as a `trade` annotation (unless the caller already drew the same
+/// plan), so the existing hark/classic trade boxes and chips render it.
+fn spec_with_analysis_trade(spec: &ChartSpec, analysis: &Analysis) -> ChartSpec {
+    let mut draw_spec = spec.clone();
+    if spec.method.is_explained() {
+        if let Some(t) = &analysis.trade {
+            let exists = draw_spec.annotations.iter().any(|a| {
+                matches!(a, Annotation::Trade { entry, stop_loss, take_profit, .. }
+                    if *entry == t.entry && *stop_loss == t.stop_loss && *take_profit == t.take_profit)
+            });
+            if !exists {
+                draw_spec.annotations.push(Annotation::Trade {
+                    side: t.side.clone(),
+                    entry: t.entry,
+                    stop_loss: t.stop_loss,
+                    take_profit: t.take_profit,
+                    time: None,
+                    label: None,
+                });
+            }
+        }
+    }
+    draw_spec
+}
+
 /// Render a chart, returning PNG bytes plus everything `auto` detected
 /// (computed even when `auto` is off; only drawn when enabled).
 /// In hark style only the last [`HARK_SHOWN_BARS`] bars are detected/drawn
 /// (the caller/`count` still caps how many bars are loaded).
 pub fn render_with_detected(spec: &ChartSpec, bars: &[Bar]) -> Result<(Vec<u8>, Detected)> {
+    let (png, detected, _analysis) = render_with_analysis(spec, bars)?;
+    Ok((png, detected))
+}
+
+/// Render a chart and also return the explained analysis for the spec's
+/// `method` (computed on exactly the bars drawn). For the full methods
+/// (`price_action` / `smc`) the hark renderer additionally draws numbered
+/// object badges and a legend panel, and injects the analysed trade plan.
+/// The default `smc_lite` method renders exactly as before.
+pub fn render_with_analysis(
+    spec: &ChartSpec,
+    bars: &[Bar],
+) -> Result<(Vec<u8>, Detected, Analysis)> {
     let bars = normalise_bars(bars);
     validate(spec, &bars)?;
-    if spec.style == ChartStyle::Hark {
+    let (shown, detected) = if spec.style == ChartStyle::Hark {
         let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
         let shown = &bars[start..];
-        let detected = detect_hark(shown, spec.effective_lookback());
-        let png = render::draw(spec, shown, &detected)?;
-        Ok((png, detected))
+        (shown, detect_hark(shown, spec.effective_lookback()))
     } else {
-        let detected = detect(&bars, spec.effective_lookback());
-        let png = render::draw(spec, &bars, &detected)?;
-        Ok((png, detected))
-    }
+        (&bars[..], detect(&bars, spec.effective_lookback()))
+    };
+    let analysis = analyse_bars(
+        &spec.symbol,
+        spec.method,
+        shown,
+        spec.effective_lookback(),
+        Some(&detected),
+    );
+    let draw_spec = spec_with_analysis_trade(spec, &analysis);
+    let for_draw = if spec.method.is_explained() {
+        Some(&analysis)
+    } else {
+        None
+    };
+    let png = render::draw(&draw_spec, shown, &detected, for_draw)?;
+    Ok((png, detected, analysis))
 }
 
 /// Hark label layout for a spec + bars pair: the exact label rectangles
@@ -2188,7 +2260,20 @@ pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayo
     let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
     let shown = &bars[start..];
     let detected = detect_hark(shown, spec.effective_lookback());
-    let plan = render::plan_hark(spec, shown, &detected)?;
+    let analysis = analyse_bars(
+        &spec.symbol,
+        spec.method,
+        shown,
+        spec.effective_lookback(),
+        Some(&detected),
+    );
+    let draw_spec = spec_with_analysis_trade(spec, &analysis);
+    let for_draw = if spec.method.is_explained() {
+        Some(&analysis)
+    } else {
+        None
+    };
+    let plan = render::plan_hark(&draw_spec, shown, &detected, for_draw)?;
     Ok(HarkLabelLayout {
         labels: plan
             .labels

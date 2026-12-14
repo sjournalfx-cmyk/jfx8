@@ -27,6 +27,7 @@ also works. No key → `401 missing_api_key` / `invalid_api_key`.
   ],                             // time: unix seconds (ms and ISO-8601 also accepted)
   "title": "GBPUSD H1 - my plan",
   "style": "hark",               // "hark" (default) | "classic" (legacy renderer)
+  "method": "smc",               // "price_action" | "smc" | absent (legacy smc-lite)
   "auto": true,                  // or {"lookback": 5}
   "swingLabels": "key",          // "key" (default) | "all" | "none"
   "autoZone": true,              // draw the auto supply/demand zone (default true)
@@ -214,10 +215,70 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 
 Query params: `symbol` (required), `timeframe=H1`, `count=120`,
 `style=hark|classic` (default `hark`; invalid → `400 invalid_spec`),
-`auto=true` (default on GET; `auto=false` disables), `lookback`,
-`swingLabels=key|all|none`, `autoZone=true|false`, `format=png|json`,
-`title`, `width`, `height`, `isDemo`, `accountId`, `symbolId`,
-`from`/`to` (epoch).
+`method=price_action|smc` (absent = legacy `smc_lite`; invalid →
+`400 invalid_spec`), `auto=true` (default on GET; `auto=false` disables),
+`lookback`, `swingLabels=key|all|none`, `autoZone=true|false`,
+`format=png|json`, `title`, `width`, `height`, `isDemo`, `accountId`,
+`symbolId`, `from`/`to` (epoch).
+
+## Explained analysis (`"method"`)
+
+Accepted values: `"price_action"`, `"smc"`, and absent/`"smc_lite"`
+(default, legacy behaviour). The response JSON (`"format": "json"`) gains
+top-level `"method"` and `"analysis"`; the PNG for a full method draws a
+numbered badge (disc with the object id) on every analysed object plus a
+legend panel under the plot (`id → short reason`, ≤ 90 chars — the full
+reason stays in JSON). The CLI mirrors this with `--explain out.json`
+(writes the analysis object) and `--scale <factor>` (fixture-loader price
+scaling only). Analysis only — it never places orders.
+
+```json
+{
+  "method": "smc",
+  "bias": "buy",
+  "bias_reason": "BOS up: bar 14 Dec 05:00 closed 161.575 through high swing 161.503 (14 Dec 01:00) - …",
+  "objects": [
+    { "id": 1, "kind": "bos", "prices": [161.503], "bar_times": [1797200400, 1797224400],
+      "reason": "BOS: close 161.575 (14 Dec 05:00) broke the high swing 161.503 (14 Dec 01:00) - …",
+      "short_reason": "BOS: close 161.575 (14 Dec 05:00) broke the high swing 161.503…" }
+  ],
+  "trade": { "side": "buy", "entry": 161.405, "stop_loss": 161.332, "take_profit": 161.953,
+              "rr": 7.51, "entry_reason": "…", "sl_reason": "…", "tp_reason": "…" },
+  "invalidation": "Buy bias invalidated by a close beyond the OB far edge 161.352 …"
+}
+```
+
+Every `reason` cites the actual bars (UTC `DD Mon HH:MM` + price) behind
+the object — no generic text. `"trade"` is `null` (with a top-level
+`"no_trade_reason"`) when no setup passes every rule; `trade: null` is a
+valid, fully-reasoned result.
+
+- **`price_action`** — fractal swings (lookback from `"lookback"` /
+  `auto.lookback`, default 3 in hark style). Trend from HH/HL (up),
+  LH/LL (down), else range — the proving swings are cited in
+  `bias_reason` (a broken opposite tail that resumes the trend is also
+  cited). Trendline only through ≥ 2 trend-side swings, flagged
+  `unconfirmed` unless a third touch lies on the line, with later
+  violations counted. Support/resistance are swing clusters with ≥ 2
+  reactions (all reactions cited). Entry trigger is the most recent pin
+  bar / engulfing / inside-bar break at a level or the trendline (last 30
+  bars). Trades are with-trend only: SL beyond the invalidating swing,
+  TP at the next opposite level, minimum 1:1.5 RR.
+- **`smc`** — BOS (continuation break) vs CHoCH (first break against the
+  prior trend), each citing the broken swing and the closing bar. The
+  order block is the **last opposite-colour candle before the impulsive
+  leg** that caused the break; its zone is body→wick, and it is valid
+  only if the leg left a matching FVG and no later close mitigated it
+  (nearer rejected candidates are named in the reason). FVGs are
+  3-candle gaps (unfilled ones shown). Liquidity is an equal-highs/lows
+  pair (≤ 2 pips) or a swept swing. The dealing range is the leg's
+  origin swing to the break-bar extreme: buys only from discount
+  (< 50%), sells only from premium (> 50%). Trade: entry at the OB near
+  edge, SL beyond the OB far edge (+2 pips), TP at the nearest unbroken
+  opposite swing, minimum 1:2 RR.
+- **`smc_lite` (default)** — explains the legacy hark overlays
+  (trendline, BOS, supply/demand zone) with bar-citing reasons and never
+  proposes a trade; rendering is unchanged from before this field existed.
 
 ## Offline CLI (`jfx-chart`)
 
@@ -231,6 +292,11 @@ jfx-chart --spec spec.json --bars bars.json --out chart.png
 `--bars` may be a bare bar array or a `/api/ctrader/candles` response
 object with a `bars` array: `{ "symbol": "EURUSD", "bars": [ … ] }`.
 Bars may also live in the spec's own `"bars"` field. The detected
-structure (`auto`) is printed as JSON to stdout. Specs mirror the POST
-body above (`symbol`, `timeframe`, `title`, `style`, `auto`,
-`swingLabels`, `autoZone`, `annotations`, `width`, `height`).
+structure (`auto`) and the explained analysis are printed as JSON to
+stdout. `--explain out.json` additionally writes the bare analysis object
+to a file; `--scale <factor>` multiplies loaded OHLC prices (fixture
+loader only, e.g. `--scale 0.01` for the captured USDJPY fixture whose
+candles came back 100× too large — see `migration/CHARTS-REPORT.md`).
+Specs mirror the POST body above (`symbol`, `timeframe`, `title`,
+`style`, `method`, `auto`, `swingLabels`, `autoZone`, `annotations`,
+`width`, `height`).

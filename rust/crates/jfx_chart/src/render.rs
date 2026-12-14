@@ -4,8 +4,8 @@ use std::io::Write;
 
 use crate::font_data::{GLYPHS_BOLD, GLYPHS_REGULAR, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
 use crate::{
-    stack_label_rects, Annotation, ChartError, ChartPoint, ChartStyle, Detected, LabelRect,
-    LineStyle, Result, ChartSpec, Bar,
+    stack_label_rects, Analysis, Annotation, ChartError, ChartPoint, ChartStyle, Detected,
+    LabelRect, LineStyle, Result, ChartSpec, Bar,
 };
 
 const SS: i32 = 2; // supersampling factor
@@ -567,9 +567,14 @@ fn annotation_prices(annotations: &[Annotation]) -> Vec<f64> {
     out
 }
 
-pub fn draw(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
+pub fn draw(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> Result<Vec<u8>> {
     if spec.style == ChartStyle::Hark {
-        draw_hark(spec, bars, detected)
+        draw_hark(spec, bars, detected, analysis)
     } else {
         draw_classic(spec, bars, detected)
     }
@@ -1285,11 +1290,94 @@ pub(crate) struct HarkPlan {
     pub axis_label_rect: LabelRect,
     pub plot_rect: LabelRect,
     pub labels: Vec<PlannedLabel>,
+    /// Legend panel under the plot (explained methods only).
+    pub legend_rect: Option<LabelRect>,
+    /// Legend lines (header first, then one per analysed object).
+    pub legend_lines: Vec<String>,
 }
 
 /// Minimum gap (final px) between a trade chip's right edge and the first
 /// price-axis number.
 const HARK_CHIP_AXIS_GAP: f64 = 8.0;
+
+/// Anchor point (final px) for an analysed object's numbered badge.
+#[allow(clippy::too_many_arguments)]
+fn badge_anchor(
+    o: &crate::AnalysedObject,
+    index_of_time: &dyn Fn(i64) -> Option<f64>,
+    index_for_time: &dyn Fn(i64) -> f64,
+    x_for_index: &dyn Fn(f64) -> f64,
+    y_for_price: &dyn Fn(f64) -> f64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    nf: f64,
+) -> (f64, f64) {
+    if o.kind == "trade" {
+        let price = o.prices.first().copied().unwrap_or(0.0);
+        return (
+            x_for_index(nf + 8.0).clamp(x0, x1),
+            y_for_price(price).clamp(y0, y1),
+        );
+    }
+    let mid = |v: &[f64]| -> Option<f64> {
+        match v.len() {
+            0 => None,
+            1 => Some(v[0]),
+            _ => Some((v[0] + v[1]) / 2.0),
+        }
+    };
+    let (time, price) = match o.kind.as_str() {
+        // Midpoint of the line (the endpoints already carry swing badges).
+        "trendline" => (
+            match (o.bar_times.first(), o.bar_times.last()) {
+                (Some(a), Some(b)) => Some((*a + *b) / 2),
+                _ => o.bar_times.first().copied(),
+            },
+            match (o.prices.first(), o.prices.last()) {
+                (Some(a), Some(b)) => Some((a + b) / 2.0),
+                _ => o.prices.first().copied(),
+            },
+        ),
+        "bos" | "choch" => (
+            o.bar_times.get(1).or_else(|| o.bar_times.first()).copied(),
+            o.prices.first().copied(),
+        ),
+        "order_block" | "fvg" | "supply_zone" | "demand_zone" => {
+            (o.bar_times.first().copied(), mid(&o.prices))
+        }
+        "resistance" | "support" | "liquidity" => {
+            (o.bar_times.last().copied(), o.prices.first().copied())
+        }
+        _ => (o.bar_times.first().copied(), o.prices.first().copied()),
+    };
+    let (Some(t), Some(pr)) = (time, price) else {
+        return ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    };
+    let idx = index_of_time(t).unwrap_or_else(|| index_for_time(t));
+    (
+        x_for_index(idx).clamp(x0, x1),
+        y_for_price(pr).clamp(y0, y1),
+    )
+}
+
+/// Collision-resolved badge rect next to its anchor (disc sized to the
+/// number text plus padding).
+fn resolve_badge(
+    anchor: (f64, f64),
+    text_w: f64,
+    obstacles: &[LabelRect],
+    bounds: LabelRect,
+) -> LabelRect {
+    let desired = LabelRect {
+        x: anchor.0 + 6.0,
+        y: anchor.1 - 8.0,
+        w: text_w + 10.0,
+        h: 16.0,
+    };
+    crate::resolve_label_rect(&desired, anchor, obstacles, bounds, 2.0)
+}
 
 /// Compute hark geometry and every label rectangle (collision-resolved).
 ///
@@ -1302,7 +1390,12 @@ const HARK_CHIP_AXIS_GAP: f64 = 8.0;
 /// in-plot labels (swing tags, Supply/Demand, BOS, manual trend/marker
 /// labels) are then placed with `resolve_label_rect` against the chips
 /// and each other.
-pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<HarkPlan> {
+pub(crate) fn plan_hark(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> Result<HarkPlan> {
     let width = spec.width.unwrap_or(1320).clamp(400, 2400);
     let height = spec.height.unwrap_or(770).clamp(300, 1600);
     let (fw, fh) = (width as i32, height as i32);
@@ -1355,7 +1448,43 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
     let margin_right = tick_w + 16.0;
     let x1 = fw as f64 - margin_right;
     let y0 = 58.0;
-    let y1 = fh as f64 - 32.0;
+    // Explained methods reserve a legend panel under the plot (below the
+    // date labels): header + one line per numbered object.
+    let (legend_lines, legend_h): (Vec<String>, f64) = match analysis {
+        Some(a) => {
+            let mut lines = vec![format!(
+                "{} bias {} - {}",
+                a.method.as_str(),
+                a.bias,
+                if a.bias_reason.chars().count() > 100 {
+                    format!("{}...", a.bias_reason.chars().take(97).collect::<String>())
+                } else {
+                    a.bias_reason.clone()
+                }
+            )];
+            for o in &a.objects {
+                lines.push(format!("{}. {}", o.id, o.short_reason));
+            }
+            let h = lines.len() as f64 * 15.0 + 10.0;
+            (lines, h.min(240.0))
+        }
+        None => (Vec::new(), 0.0),
+    };
+    let y1 = if analysis.is_some() {
+        fh as f64 - 32.0 - legend_h - 4.0
+    } else {
+        fh as f64 - 32.0
+    };
+    let legend_rect = if analysis.is_some() {
+        Some(LabelRect {
+            x: x0,
+            y: y1 + 28.0,
+            w: x1 - x0,
+            h: legend_h,
+        })
+    } else {
+        None
+    };
     let axis_label_x = x1 + 10.0;
     let axis_label_rect = LabelRect {
         x: axis_label_x,
@@ -1510,7 +1639,7 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
     } else {
         &detected.higher_lows
     };
-    for swing in tag_seq {
+    for swing in tag_seq.iter().filter(|_| analysis.is_none()) {
         if let Some(idx) = index_of_time(swing.time) {
             let cx = x_for_index(idx);
             let cy = y_for_price(swing.price);
@@ -1530,7 +1659,7 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
             });
         }
     }
-    if spec.auto_zone {
+    if spec.auto_zone && analysis.is_none() {
         if let Some(z) = &detected.zone {
             if let Some(idx) = index_of_time(z.time) {
                 let down = z.kind == "supply";
@@ -1562,7 +1691,7 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
             }
         }
     }
-    if let Some(bos) = &detected.bos {
+    if let Some(bos) = detected.bos.as_ref().filter(|_| analysis.is_none()) {
         if let (Some(j), Some(k)) = (index_of_time(bos.swing_time), index_of_time(bos.time)) {
             let by = y_for_price(bos.swing_price);
             if by >= y0 && by <= y1 {
@@ -1646,6 +1775,26 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
         });
     }
 
+    // Explained methods: one numbered badge per analysed object, resolved
+    // against the chips and every label placed so far (never overlapping).
+    if let Some(a) = analysis {
+        for o in &a.objects {
+            let anchor = badge_anchor(o, &index_of_time, &index_for_time, &x_for_index, &y_for_price, x0, x1, y0, y1, nf);
+            let text = o.id.to_string();
+            let tw = Canvas::text_width_final(&text, 1);
+            let rect = resolve_badge(anchor, tw, &obstacles, bounds);
+            obstacles.push(rect);
+            labels.push(PlannedLabel {
+                text,
+                rect,
+                color: HARK_LH,
+                kind: "explain_badge",
+                bold: true,
+                chip: false,
+            });
+        }
+    }
+
     Ok(HarkPlan {
         width,
         height,
@@ -1659,6 +1808,8 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
         axis_label_rect,
         plot_rect,
         labels,
+        legend_rect,
+        legend_lines,
     })
 }
 
@@ -1668,8 +1819,13 @@ pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> 
 /// `e = n + 8` (widened when a mono-font trade chip needs more room, see
 /// `plan_hark`), so trade chips sit inside the plot, clear of the
 /// price-axis numbers, and in-plot labels are collision-resolved.
-fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
-    let plan = plan_hark(spec, bars, detected)?;
+fn draw_hark(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> Result<Vec<u8>> {
+    let plan = plan_hark(spec, bars, detected, analysis)?;
     let (width, height) = (plan.width, plan.height);
     let (fw, _fh) = (width as i32, height as i32);
     let mut canvas = Canvas::new(fw * SS, height as i32 * SS, HARK_BG);
@@ -1835,7 +1991,7 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
     // Auto supply/demand zone: body-top->high (supply) / low->body-bottom
     // (demand) of the LH3/HL3 candle, from that candle to n+5.5 (the
     // script's Rectangle), label "Supply"/"Demand" just outside the zone.
-    if spec.auto_zone {
+    if spec.auto_zone && analysis.is_none() {
         if let Some(z) = &detected.zone {
             if let Some(idx) = index_of_time(z.time) {
                 let down = z.kind == "supply";
@@ -1855,8 +2011,9 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
     }
 
     // Trendline LH1->LH3 (or HL1->HL3) extended to min(n+3, last+12),
-    // lavender, no end dots (script ax.plot).
-    if let Some(trend) = &detected.trend {
+    // lavender, no end dots (script ax.plot). Suppressed in explained
+    // mode, where the analysed trendline object is drawn instead.
+    if let Some(trend) = detected.trend.as_ref().filter(|_| analysis.is_none()) {
         if trend.points.len() >= 2 {
             let first = &trend.points[0];
             let last = &trend.points[trend.points.len() - 1];
@@ -1885,7 +2042,8 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
     // LH1..3 / HL1..3 tags are drawn from the label plan (below).
 
     // BOS: orange dashed segment swing -> break+3, label "BOS <price>".
-    if let Some(bos) = &detected.bos {
+    // Suppressed in explained mode (the analysed bos/choch object draws it).
+    if let Some(bos) = detected.bos.as_ref().filter(|_| analysis.is_none()) {
         if let (Some(j), Some(k)) = (index_of_time(bos.swing_time), index_of_time(bos.time)) {
             let by = y_for_price(bos.swing_price);
             if by >= y0 && by <= y1 {
@@ -1987,20 +2145,151 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
         }
     }
 
+    // Explained objects: shapes drawn from the analysis itself (zones,
+    // levels, analysed trendline/BOS segments, swing discs, trigger
+    // diamond, dealing-range dotted lines). Numbered badges + the legend
+    // below reference these by id.
+    if let Some(a) = analysis {
+        let last_close = bars.last().map_or(0.0, |b| b.close);
+        for o in &a.objects {
+            let t_idx = |k: usize| -> Option<f64> {
+                o.bar_times.get(k).and_then(|t| index_of_time(*t))
+            };
+            match o.kind.as_str() {
+                "order_block" | "fvg" => {
+                    if let (Some(i0), Some(lo), Some(hi)) =
+                        (t_idx(0), o.prices.first(), o.prices.get(1))
+                    {
+                        let mid = (lo + hi) / 2.0;
+                        let (c, alpha) = if o.kind == "order_block" {
+                            (if mid < last_close { UP } else { DOWN }, 0.18)
+                        } else {
+                            (HARK_LAVENDER, 0.16)
+                        };
+                        let zx0 = x_for_index(i0 - 0.5).max(x0);
+                        let zx1 = x_for_index(nf + 5.5).min(x1);
+                        let zy_top = y_for_price(*hi);
+                        let zy_bot = y_for_price(*lo);
+                        if zy_bot > zy_top && zx1 > zx0 {
+                            canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, alpha);
+                        }
+                    }
+                }
+                "resistance" | "support" | "liquidity" => {
+                    if let Some(price) = o.prices.first() {
+                        let hy = y_for_price(*price);
+                        if hy >= y0 && hy <= y1 {
+                            let (c, style) = match o.kind.as_str() {
+                                "resistance" => (HARK_LH, LineStyle::Dashed),
+                                "support" => (UP, LineStyle::Dashed),
+                                _ => (HARK_BOS, LineStyle::Dashed),
+                            };
+                            canvas.line(x0, hy, x1, hy, c, 1.2, style);
+                        }
+                    }
+                }
+                "trendline" => {
+                    if let (Some(i0), Some(i1), Some(p0), Some(p1)) = (
+                        t_idx(0),
+                        o.bar_times.len().checked_sub(1).and_then(&t_idx),
+                        o.prices.first(),
+                        o.prices.last(),
+                    ) {
+                        let ax = x_for_index(i0);
+                        let ay = y_for_price(*p0);
+                        let bx = x_for_index(i1);
+                        let by = y_for_price(*p1);
+                        let xe = (nf + 3.0).min(i1 + 12.0);
+                        let ex = x_for_index(xe);
+                        let ey = if (bx - ax).abs() > f64::EPSILON {
+                            ay + (by - ay) / (bx - ax) * (ex - ax)
+                        } else {
+                            by
+                        };
+                        if let Some((sx0, sy0, sx1, sy1)) =
+                            clip_segment(ax, ay, ex, ey, x0, y0, x1, y1)
+                        {
+                            canvas.line(sx0, sy0, sx1, sy1, HARK_LAVENDER, 1.4, LineStyle::Solid);
+                        }
+                    }
+                }
+                "bos" | "choch" => {
+                    if let (Some(j), Some(k), Some(price)) = (t_idx(0), t_idx(1), o.prices.first()) {
+                        let by = y_for_price(*price);
+                        if by >= y0 && by <= y1 {
+                            let bx0 = x_for_index(j);
+                            let bx1 = x_for_index(k + 3.0).min(x1);
+                            canvas.line(bx0, by, bx1, by, HARK_BOS, 1.4, LineStyle::Dashed);
+                        }
+                    }
+                }
+                "swing_high" | "swing_low" => {
+                    if let (Some(i0), Some(price)) = (t_idx(0), o.prices.first()) {
+                        let c = if o.kind == "swing_high" { HARK_LH } else { UP };
+                        canvas.disc(
+                            x_for_index(i0).clamp(x0, x1),
+                            y_for_price(*price).clamp(y0, y1),
+                            2.4,
+                            c,
+                        );
+                    }
+                }
+                "trigger" => {
+                    if let (Some(i0), Some(price)) = (t_idx(0), o.prices.first()) {
+                        let mx = x_for_index(i0).clamp(x0, x1);
+                        let my = y_for_price(*price).clamp(y0, y1);
+                        for (dx0, dy0, dx1, dy1) in
+                            [(-4.0, -4.0, 0.0, 0.0), (4.0, 0.0, 0.0, 4.0), (0.0, 4.0, -4.0, 0.0), (0.0, -4.0, 4.0, 0.0)]
+                        {
+                            canvas.line(mx + dx0, my + dy0, mx + dx1, my + dy1, HARK_BOS, 1.6, LineStyle::Solid);
+                        }
+                    }
+                }
+                "premium_discount" => {
+                    if let (Some(i0), Some(i1)) = (t_idx(0), t_idx(1)) {
+                        for price in &o.prices {
+                            let hy = y_for_price(*price);
+                            if hy >= y0 && hy <= y1 {
+                                canvas.line(
+                                    x_for_index(i0),
+                                    hy,
+                                    x_for_index(i1),
+                                    hy,
+                                    HARK_MUTED,
+                                    1.0,
+                                    LineStyle::Dotted,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Planned labels last (on top of candles/lines): plain in-plot
-    // labels first (BOS/Supply/swing/trend/marker, collision-resolved),
-    // then bordered chips (trade/hline) inside the plot, clear of the
-    // price-axis numbers.
+    // labels first (BOS/Supply/swing/trend/marker, collision-resolved;
+    // numbered badges in explained mode), then bordered chips
+    // (trade/hline) inside the plot, clear of the price-axis numbers.
     for l in plan.labels.iter().filter(|l| !l.chip) {
-        canvas.text(
-            l.rect.x,
-            l.rect.y,
-            &l.text,
-            1,
-            l.color,
-            l.bold,
-            Align::Left,
-        );
+        if l.kind == "explain_badge" {
+            let cx = l.rect.x + l.rect.w / 2.0;
+            let cy = l.rect.y + l.rect.h / 2.0;
+            let r = (l.rect.h / 2.0).max(8.0);
+            canvas.disc(cx, cy, r, HARK_LH);
+            canvas.text(cx, l.rect.y + 2.0, &l.text, 1, HARK_BG, true, Align::Center);
+        } else {
+            canvas.text(
+                l.rect.x,
+                l.rect.y,
+                &l.text,
+                1,
+                l.color,
+                l.bold,
+                Align::Left,
+            );
+        }
     }
     for l in plan.labels.iter().filter(|l| l.chip) {
         canvas.chip_bordered(&l.rect, &l.text, l.color, HARK_BG);
@@ -2030,6 +2319,27 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
                 HARK_TEXT,
                 false,
                 Align::Center,
+            );
+        }
+    }
+
+    // Legend panel (explained methods): header + numbered short reasons.
+    if let Some(rect) = plan.legend_rect {
+        canvas.fill(rect.x, rect.y, rect.x1(), rect.y1(), HARK_PANEL);
+        canvas.line(rect.x, rect.y, rect.x1(), rect.y, HARK_GRID, 1.0, LineStyle::Solid);
+        canvas.line(rect.x, rect.y1(), rect.x1(), rect.y1(), HARK_GRID, 1.0, LineStyle::Solid);
+        canvas.line(rect.x, rect.y, rect.x, rect.y1(), HARK_GRID, 1.0, LineStyle::Solid);
+        canvas.line(rect.x1(), rect.y, rect.x1(), rect.y1(), HARK_GRID, 1.0, LineStyle::Solid);
+        for (i, line) in plan.legend_lines.iter().enumerate() {
+            let bold = i == 0;
+            canvas.text(
+                rect.x + 8.0,
+                rect.y + 5.0 + i as f64 * 15.0,
+                line,
+                1,
+                if bold { HARK_LH } else { HARK_TEXT },
+                bold,
+                Align::Left,
             );
         }
     }

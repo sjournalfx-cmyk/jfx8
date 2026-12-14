@@ -1,0 +1,11 @@
+{
+  "symbol": "USDJPY",
+  "timeframe": "H1",
+  "title": "USDJPY H1 - explained SMC (live fixture, prices /100)",
+  "style": "hark",
+  "method": "smc",
+  "auto": true,
+  "width": 1320,
+  "height": 950,
+  "annotations": []
+}

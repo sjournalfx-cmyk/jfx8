@@ -69,6 +69,7 @@ fn full_spec() -> ChartSpec {
         height: Some(800),
         price_axis_right: true,
         style: jfx_chart::ChartStyle::Classic,
+        method: jfx_chart::AnalysisMethod::SmcLite,
         auto: jfx_chart::AutoSpec::On { lookback: 3 },
         swing_labels: jfx_chart::SwingLabels::Key,
         auto_zone: true,
@@ -527,6 +528,174 @@ fn classic_style_is_unchanged_default_lookback() {
     assert_eq!(spec.effective_lookback(), 5);
     let bad = ChartSpec::from_json_value(&serde_json::json!({"style": "nope"}));
     assert!(bad.is_err(), "bad style must be rejected: {bad:?}");
+}
+
+fn live_bars_scaled(name: &str, scale: f64) -> Vec<Bar> {
+    live_bars(name)
+        .into_iter()
+        .map(|mut b| {
+            b.open *= scale;
+            b.high *= scale;
+            b.low *= scale;
+            b.close *= scale;
+            b
+        })
+        .collect()
+}
+
+fn assert_reasons_cite_bars(analysis: &jfx_chart::Analysis) {
+    assert!(!analysis.objects.is_empty(), "objects: {analysis:?}");
+    for o in &analysis.objects {
+        assert!(!o.reason.is_empty(), "empty reason: {o:?}");
+        assert!(
+            o.bar_times
+                .iter()
+                .any(|t| o.reason.contains(&jfx_chart::format_bar_time(*t))),
+            "reason must cite one of its bar times: {o:?}"
+        );
+        assert!(
+            o.short_reason.chars().count() <= 90,
+            "legend reason too long: {o:?}"
+        );
+    }
+    assert!(!analysis.bias_reason.is_empty());
+    assert!(!analysis.invalidation.is_empty());
+}
+
+#[test]
+fn explained_price_action_on_live_gbpusd() {
+    let bars = live_bars("live-GBPUSD.json");
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "hark",
+        "method": "price_action", "auto": true, "width": 1320, "height": 950
+    }))
+    .expect("spec parses");
+    assert_eq!(spec.method, jfx_chart::AnalysisMethod::PriceAction);
+    let (png, _detected, analysis) =
+        jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+    assert_eq!(png_dims(&png), (1320, 950));
+    assert_eq!(analysis.method.as_str(), "price_action");
+    assert_eq!(analysis.bias, "sell", "bias: {}", analysis.bias_reason);
+    let kinds: Vec<&str> = analysis.objects.iter().map(|o| o.kind.as_str()).collect();
+    for k in ["trendline", "resistance", "support", "trigger"] {
+        assert!(kinds.contains(&k), "{k} missing: {kinds:?}");
+    }
+    let trendline = analysis
+        .objects
+        .iter()
+        .find(|o| o.kind == "trendline")
+        .expect("trendline");
+    assert!(
+        trendline.bar_times.len() >= 2,
+        "trendline needs >=2 swing points: {trendline:?}"
+    );
+    // RR filter: the engulfing trigger has no support level below it to
+    // reach 1:1.5, so the trade must be null with that reason.
+    assert!(analysis.trade.is_none(), "trade: {:?}", analysis.trade);
+    let no_trade = analysis.no_trade_reason.as_deref().unwrap_or("");
+    assert!(no_trade.contains("RR"), "no-trade reason: {no_trade}");
+    assert_reasons_cite_bars(&analysis);
+    // Default method keeps legacy behaviour (smc_lite, no badges).
+    let default_spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "hark", "auto": true
+    }))
+    .expect("default spec");
+    assert_eq!(default_spec.method, jfx_chart::AnalysisMethod::SmcLite);
+    let bad = ChartSpec::from_json_value(&serde_json::json!({"method": "astrology"}));
+    assert!(bad.is_err(), "bad method must be rejected: {bad:?}");
+}
+
+#[test]
+fn explained_smc_on_live_usdjpy_scaled() {
+    // Fixture quirk: captured USDJPY bars are 100x too large (~16179.3 for
+    // a ~161.793 pair); divide by 100 in this loader only.
+    let bars = live_bars_scaled("live-USDJPY.json", 0.01);
+    let last_close = bars.last().expect("bars").close;
+    assert!(
+        (160.0..163.0).contains(&last_close),
+        "scaled close should be a real USDJPY price: {last_close}"
+    );
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "USDJPY", "timeframe": "H1", "style": "hark",
+        "method": "smc", "auto": true, "width": 1320, "height": 950
+    }))
+    .expect("spec parses");
+    let (png, _detected, analysis) =
+        jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+    assert_eq!(png_dims(&png), (1320, 950));
+    assert_eq!(analysis.method.as_str(), "smc");
+    assert_eq!(analysis.bias, "buy", "bias: {}", analysis.bias_reason);
+    let kinds: Vec<&str> = analysis.objects.iter().map(|o| o.kind.as_str()).collect();
+    for k in ["bos", "order_block", "fvg", "premium_discount", "trade"] {
+        assert!(kinds.contains(&k), "{k} missing: {kinds:?}");
+    }
+    let trade = analysis.trade.as_ref().expect("SMC trade expected");
+    assert_eq!(trade.side, "buy");
+    assert!(trade.rr >= 2.0, "SMC min RR 1:2: {trade:?}");
+    assert!((trade.entry - 161.405).abs() < 1e-6, "OB edge entry: {trade:?}");
+    assert!(trade.stop_loss < trade.entry && trade.take_profit > trade.entry);
+    assert!(!trade.entry_reason.is_empty() && !trade.sl_reason.is_empty() && !trade.tp_reason.is_empty());
+    assert_reasons_cite_bars(&analysis);
+    // OB picker on the live series: last down candle before the BOS leg.
+    let shown = &bars[bars.len() - 110..];
+    let events = jfx_chart::classify_breaks(shown, 3);
+    let ev = events.last().expect("break event");
+    assert_eq!(ev.kind, "bos");
+    assert_eq!(ev.direction, "up");
+    let pick = jfx_chart::pick_order_block("USDJPY", shown, ev.break_idx, ev.break_idx - 3, true)
+        .expect("live OB pick");
+    assert_eq!(pick.bar_index, ev.break_idx - 1);
+}
+
+#[test]
+fn explained_badges_never_overlap_in_layout() {
+    use jfx_chart::LabelRect;
+    let bars = live_bars("live-GBPUSD.json");
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "hark",
+        "method": "price_action", "auto": true, "width": 1320, "height": 950
+    }))
+    .expect("spec parses");
+    let (_png, _detected, analysis) =
+        jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+    let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("layout");
+    let badges: Vec<_> = layout
+        .labels
+        .iter()
+        .filter(|l| l.kind == "explain_badge")
+        .collect();
+    assert_eq!(
+        badges.len(),
+        analysis.objects.len(),
+        "one badge per analysed object: {badges:?}"
+    );
+    let plot: LabelRect = layout.plot_rect;
+    for l in &layout.labels {
+        assert!(
+            l.rect.x >= plot.x - 1e-9
+                && l.rect.y >= plot.y - 1e-9
+                && l.rect.x1() <= plot.x1() + 1e-9
+                && l.rect.y1() <= plot.y1() + 1e-9,
+            "label {:?} escapes plot: {:?}",
+            l.text,
+            l.rect
+        );
+        assert!(
+            !l.rect.overlaps(&layout.axis_label_rect, 0.0),
+            "label {:?} covers axis numbers",
+            l.text
+        );
+    }
+    for i in 0..layout.labels.len() {
+        for j in (i + 1)..layout.labels.len() {
+            assert!(
+                !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 0.0),
+                "labels {:?} and {:?} intersect",
+                layout.labels[i].text,
+                layout.labels[j].text
+            );
+        }
+    }
 }
 
 #[test]

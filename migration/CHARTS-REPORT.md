@@ -485,3 +485,206 @@ Both PNGs were opened next to `reference/*-hark.png` and iterated:
 all chips (incl. `TP … 1:2.0R`) sit fully inside the plot with a clear
 gap before the axis numbers, nothing is drawn over the numbers, and
 the EURUSD BOS label no longer runs into the Entry chip.
+
+## Explained analysis — Price Action vs SMC
+
+Branch `rust-migration`. Every object the engine draws now carries a
+data-backed reason citing the actual bars (UTC time + price), and the
+trade direction is justified bar by bar. Scope stayed inside
+`rust/crates/jfx_chart` (+ tests, CLI), the `jfx_api` chart route,
+`docs/CHARTS-API.md` and `migration/`. Analysis only — nothing places
+orders. No levels are hard-coded anywhere: the detector finds them.
+
+### What changed
+
+1. **`"method"` on the spec** (`AnalysisMethod` in
+   `rust/crates/jfx_chart/src/analysis.rs`, wired through
+   `ChartSpec::from_json_value`, the GET query parser and the CLI):
+   `"price_action"`, `"smc"`, or absent. Absent keeps the previous
+   behaviour exactly (legacy `smc_lite`: the hark overlays are explained
+   in JSON but rendering is unchanged and no trade is proposed).
+   Invalid values are `400 invalid_spec`.
+2. **`analysis` in responses** — `format: "json"` and CLI `--explain`
+   return `{method, bias, bias_reason, objects[{id, kind, prices,
+   bar_times, reason, short_reason}], trade|null (+ no_trade_reason when
+   null), invalidation}`. `render_with_analysis` is the new entry point;
+   `render_with_detected` keeps its signature.
+3. **Price-action rules** — fractal swings (configurable lookback,
+   default 3 in hark style); trend proven by HH/HL up, LH/LL down, or
+   resumed when a monotonic tail breaks the opposite side's last extreme
+   (the proving swings and the break bar are cited in `bias_reason`);
+   trendline only through ≥ 2 trend-side swings of the last tail pair,
+   flagged `unconfirmed` unless a third swing lies on the line, with
+   post-point violations counted and cited; S/R from swing clusters with
+   ≥ 2 reactions (all cited, broken levels flagged); trigger = most
+   recent pin bar / engulfing / inside-bar break at a level or the
+   trendline in the last 30 bars; trades with-trend only, SL beyond the
+   invalidating swing, TP at the next opposite level, min 1:1.5 RR.
+4. **SMC rules** — `classify_breaks` walks lagged-confirmed swings:
+   continuation breaks are BOS, the first break against the prior trend
+   is CHoCH (broken swing + closing bar cited). `pick_order_block`
+   takes the **last opposite-colour candle before the impulsive leg**
+   (zone = body→wick), valid only if the leg left a matching FVG after
+   it and no post-break close mitigated it; rejected nearer candidates
+   are named in the reason. FVGs are 3-candle gaps (fills judged against
+   later bars). Liquidity = most recent equal-highs/lows pair (≤ 2 pips)
+   or a swept swing. The dealing range is the leg origin swing to the
+   break-bar extreme; buys only < 50% (discount), sells only > 50%
+   (premium). Trade: entry at the OB near edge, SL beyond the OB far
+   edge (+2 pips), TP at the nearest unbroken opposite swing, min 1:2.
+5. **Rendering** — for the full methods the hark renderer draws numbered
+   badges (amber discs, collision-resolved against chips/labels via the
+   existing plan) on every analysed object, draws the object shapes from
+   the analysis itself (zones, levels, analysed trendline/BOS, dealing
+   range), injects the analysed trade as the usual hark trade box, and
+   adds a legend panel under the plot (`id → short_reason`, ≤ 90 chars;
+   full text stays in JSON). The hark look and the no-overlap guarantees
+   from the label-fix pass are preserved (badges are part of
+   `hark_label_layout`).
+
+### USDJPY scaling bug (evidence, not fixed here)
+
+`migration/charts/live-USDJPY.json` carries `"digits": 3` and bars such
+as `open 16049.9 … close 16179.3` — exactly 100× a real USDJPY quote
+(~160.499 … 161.793). GBPUSD/EURUSD (digits 5) in the same capture are
+correctly scaled. Mechanism: `api/_lib/candlesHandler.ts:267-274`
+divides trendbar integers by `10^digits`, on the stated assumption that
+cTrader scales prices by the symbol's digits; the Rust harvester
+documents the opposite (`rust/crates/jfx_api/src/harvest.rs:64-66`:
+prices arrive scaled by 10^5 fixed, `digits` is display rounding only,
+"note `candlesHandler.ts` uses 10^digits instead"). With raw prices at
+10^5 scale, dividing by 10^3 for a JPY pair (digits 3) inflates every
+price by exactly 100×; digits-5 pairs are unaffected. Per the task, the
+endpoint is **not** changed here: the fixture loader divides this one
+file by 100 (`--scale 0.01` on the CLI; the tests scale in their loader)
+and the bug is recorded here for a follow-up fix.
+
+### Live test — GBPUSD, `price_action`
+
+Spec `migration/charts/pa-GBPUSD-spec.json`, bars
+`migration/charts/live-GBPUSD.json` (last 110 shown, lookback 3).
+Outputs: `migration/charts/explain-GBPUSD.json`,
+`migration/charts/pa-GBPUSD.png` (1320×950, opened and iterated).
+
+**Bias: sell.** "Lower-highs tail LH 1.29273 (13 Dec 22:00), LH 1.29230
+(14 Dec 05:00), LH 1.28912 (14 Dec 14:00) with higher lows …, then the
+last HL 1.29051 (14 Dec 02:00) was broken by the close 1.28913
+(14 Dec 07:00)" — the downtrend resumes on that break.
+
+Objects (numbered on the chart):
+
+1. `trendline` 1.29230 (14 Dec 05:00) → 1.28912 (14 Dec 14:00) through
+   the last two LH swings; **unconfirmed** (no third touch on the line),
+   no violations after the second point.
+2. `resistance` 1.29273 — 3 reactions: 1.29293 (10 Dec 22:00), 1.29273
+   (13 Dec 22:00), 1.29230 (14 Dec 05:00).
+3. `support` 1.29001 — 3 reactions (10 Dec 21:00, 11 Dec 04:00, 11 Dec
+   17:00), already broken by the last close 1.28503 (14 Dec 18:00), now
+   overhead.
+4. `swing_high` LH 1.29230 (14 Dec 05:00); 5. `swing_high` LH 1.28912
+   (14 Dec 14:00) — the trendline points (fractal, lookback 3).
+6. `swing_low` HL 1.29051 (14 Dec 02:00) broken by close 1.28913
+   (14 Dec 07:00) — the resuming break.
+7. `trigger` — bearish engulfing at the trendline: bar 14 Dec 14:00
+   (open 1.28826, high 1.28912, low 1.28607, close 1.28655).
+
+**Trade: null.** The engulfing trigger exists, but there is no support
+level below its close (1.28655) left to target — the nearest support
+cluster sits at 1.29001, above the entry — so RR cannot reach 1.5.
+`no_trade_reason` states exactly that, citing the trigger close. A
+valid no-setup result, not a missing analysis.
+
+### Live test — USDJPY, `smc` (prices ÷100 in the loader only)
+
+Spec `migration/charts/smc-USDJPY-spec.json`, bars
+`migration/charts/live-USDJPY.json` with `--scale 0.01`. Outputs:
+`migration/charts/explain-USDJPY.json`,
+`migration/charts/smc-USDJPY.png` (1320×950, opened and iterated).
+
+**Bias: buy.** "BOS up: bar 14 Dec 05:00 closed 161.575 through high
+swing 161.503 (14 Dec 01:00) — continuation: the prior break was also
+up (11 Dec 16:00), so this is a BOS, not a reversal."
+
+Objects:
+
+1. `bos` — close 161.575 (14 Dec 05:00) broke swing high 161.503
+   (14 Dec 01:00).
+2. `order_block` — bullish demand block from the last down candle
+   before the impulse, bar 14 Dec 04:00 (open 161.411, high 161.455,
+   low 161.352, close 161.405) → zone 161.352..161.405 (body→wick).
+   The leg left the FVG below; no bar after the break closed beyond
+   161.352, so it is unmitigated (no nearer candidate needed rejecting).
+3. `fvg` — bullish 161.455..161.539 from bars 161.455 (14 Dec 04:00),
+   161.575 (14 Dec 05:00), 161.539 (14 Dec 06:00); unfilled at the last
+   bar.
+4. `liquidity` — equal highs 161.721 (10 Dec 15:00) and 161.709
+   (11 Dec 04:00), 1.2 pips apart; taken out by the close 161.795
+   (14 Dec 08:00).
+5. `premium_discount` — entry 161.405 sits at 29% of the dealing range
+   161.331..161.589 (origin swing low 161.331, 14 Dec 02:00, to the
+   break-bar extreme 161.589, 14 Dec 05:00): discount, so buys allowed.
+6. `trade` — see below.
+
+**Trade: buy limit at the OB.** Entry 161.405 (near edge of the block,
+bar 14 Dec 04:00), SL 161.332 (2 pips beyond the far edge 161.352;
+risk 7 pips — a close below invalidates the block), TP 161.953 (55
+pips reward; nearest unbroken opposite swing high, 14 Dec 16:00) =
+**1:7.51R**, above the 1:2 SMC minimum. Invalidation: a close beyond
+161.352. This is a pullback-into-the-block plan, drawn from the block
+bar to the right edge; the last close (161.793, 14 Dec 18:00) has not
+reached the TP.
+
+### Tests
+
+New (10):
+
+- Unit (`analysis.rs`): OB picker picks the correct last opposite
+  candle on a synthetic series and rejects a mitigated one (falls back
+  to the earlier valid block, rejection cited); BOS-up then CHoCH-down
+  classification on a synthetic HH/HL series; trendline absent without
+  two trend swings (contracting range); every object's reason cites one
+  of its bar times and every `short_reason` is ≤ 90 chars; method
+  parsing.
+- Integration (`tests/chart.rs`): explained PA on live GBPUSD (bias
+  sell, trendline ≥ 2 points, `trade: null` from the RR filter, reasons
+  cite bars); explained SMC on scaled live USDJPY (bias buy, OB edge
+  entry 161.405, RR ≥ 2, live OB pick = bar before the BOS); explained
+  badge layout (one badge per object, no overlaps, nothing over the
+  axis numbers or outside the plot).
+- Route (`routes_charts.rs`): POST `format: json` with
+  `"method": "price_action"` returns `analysis` with citing reasons;
+  bad method → 400; absent method returns `smc_lite` with `trade: null`.
+
+```text
+$ cargo test --workspace             (in rust/)
+suites=33 passed=264 failed=0        (was 254; +10 new)
+
+$ cargo clippy --workspace -- -D warnings
+    Finished dev profile            (exit 0; also clean with --all-targets)
+```
+
+Generated from `rust/` with the CLI, force-added:
+
+```bash
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/pa-GBPUSD-spec.json \
+  --bars ../migration/charts/live-GBPUSD.json \
+  --out  ../migration/charts/pa-GBPUSD.png \
+  --explain ../migration/charts/explain-GBPUSD.json
+# sell bias, 7 objects, trade null (RR filter)
+
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/smc-USDJPY-spec.json \
+  --bars ../migration/charts/live-USDJPY.json --scale 0.01 \
+  --out  ../migration/charts/smc-USDJPY.png \
+  --explain ../migration/charts/explain-USDJPY.json
+# buy bias, 6 objects, trade 161.405 / 161.332 / 161.953 = 1:7.51R
+
+git add -f migration/charts/pa-GBPUSD.png migration/charts/smc-USDJPY.png
+```
+
+Both PNGs were opened and iterated until clean: numbered badges sit on
+their objects without covering the price-axis numbers, the legend panel
+under the plot matches the JSON ids, and the hark style (palette,
+chips, date ticks) is unchanged. No orders were placed or sized —
+analysis only.

@@ -309,6 +309,13 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
             Err(e) => return Err(bad_request(e.code(), &e.to_string())),
         },
     };
+    let method = match get("method") {
+        None => jfx_chart::AnalysisMethod::SmcLite,
+        Some(v) => match jfx_chart::AnalysisMethod::parse(&v) {
+            Ok(m) => m,
+            Err(e) => return Err(bad_request("invalid_spec", &e)),
+        },
+    };
     let auto_zone = match get("autoZone").or_else(|| get("auto_zone")) {
         None => true,
         Some(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -332,6 +339,7 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
             .or_else(|| get("priceAxis"))
             .is_some_and(|v| v.eq_ignore_ascii_case("left")),
         style,
+        method,
         auto: if auto_on {
             // 0 = timeframe default (5 on H1, else 3), resolved at render.
             jfx_chart::AutoSpec::On {
@@ -590,7 +598,7 @@ async fn render_inner(
         spec.symbol = symbol.clone();
     }
 
-    let (png, detected) = match jfx_chart::render_with_detected(&spec, &bars) {
+    let (png, detected, analysis) = match jfx_chart::render_with_analysis(&spec, &bars) {
         Ok(v) => v,
         Err(e) => {
             charts_audit(state, key_id.as_deref(), Some(&user_id), 400, start_ms, headers).await;
@@ -614,9 +622,11 @@ async fn render_inner(
                 "symbol": spec.symbol,
                 "timeframe": timeframe,
                 "style": spec.style.as_str(),
+                "method": spec.method.as_str(),
                 "bars_used": bars_used,
                 "bars_shown": bars_shown,
                 "detected": detected,
+                "analysis": analysis,
                 "image_base64": base64_encode(&png),
             }),
         )

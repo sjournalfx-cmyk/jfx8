@@ -276,6 +276,67 @@ async fn charts_rate_limited_is_429() {
     );
 }
 
+#[tokio::test]
+async fn charts_json_with_method_returns_analysis() {
+    let (app, _up, _broker) = make_app(pat_row(&["trades:read"]), MockBrokerConfig::default());
+    let mut body = inline_body("json");
+    body["method"] = json!("price_action");
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["method"], "price_action");
+    assert_eq!(body["analysis"]["method"], "price_action");
+    assert!(body["analysis"]["bias"].is_string());
+    let objects = body["analysis"]["objects"]
+        .as_array()
+        .expect("analysis objects");
+    assert!(!objects.is_empty(), "objects: {body}");
+    for o in objects {
+        assert!(
+            o["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "object reason present: {o}"
+        );
+        assert!(o["bar_times"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+    // Bad method is a 400 invalid_spec; absent method defaults to smc_lite.
+    let mut bad = inline_body("json");
+    bad["method"] = json!("astrology");
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(bad),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = app
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(inline_body("json")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["method"], "smc_lite");
+    assert_eq!(body["analysis"]["method"], "smc_lite");
+    assert!(body["analysis"]["trade"].is_null());
+}
+
 #[test]
 fn mock_config_fixture_sanity() {
     // Guard against fixture drift in the seam test above.

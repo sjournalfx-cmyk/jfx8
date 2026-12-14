@@ -1,0 +1,11 @@
+{
+  "symbol": "GBPUSD",
+  "timeframe": "H1",
+  "title": "GBPUSD H1 - explained price action (live fixture)",
+  "style": "hark",
+  "method": "price_action",
+  "auto": true,
+  "width": 1320,
+  "height": 950,
+  "annotations": []
+}
