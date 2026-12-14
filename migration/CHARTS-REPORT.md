@@ -421,3 +421,67 @@ steps 0.0025 / 50, date ticks all match; remaining differences are the
 embedded mono bitmap font — wider title/chips, `-` for `·` — and one
 suppressed price-tick label per chart where a chip sits on it).
 
+
+## Label fix
+
+Fixed the two hark-style label collisions (`rust/crates/jfx_chart`
+only):
+
+1. **Chips vs price axis** — tick numbers moved to `x1 + 10` and trade
+   chips now end by `x1 - 2` (fully inside the plot, 12 px before the
+   first axis number, >= 8 px required). When the widest chip
+   (`TP … 1:2.0R`, 262 px EUR / 271 px XAU in the mono bitmap font)
+   does not fit the script's 16-bar right extension at `e + 0.5`, the
+   x domain is widened so the whole chip column fits; on a canvas too
+   narrow for that, chips right-align to the same limit. Chips also
+   stack vertically (`stack_label_rects`) so Entry/SL/TP never overlap
+   each other.
+2. **In-plot labels vs chips/each other** — new shared planner
+   (`plan_hark`, also exposed as `jfx_chart::hark_label_layout` /
+   `PlottedLabel` / `resolve_label_rect`): swing tags, Supply/Demand,
+   BOS, manual trendline and marker labels are placed closest-first
+   (vertical nudge above/below their line preferred, then left of the
+   line end / clear of the obstacle) against the chips and already
+   placed labels. On EURUSD the `BOS 1.07757` label, level with
+   `Entry 1.07750`, now sits above its dashed line, clear of the Entry
+   chip. Date tick labels that would touch a neighbour are skipped
+   (grid lines stay). Detection, API contract and classic style are
+   unchanged.
+
+Tests added: `hark_live_labels_never_collide_or_cover_axis`
+(both live fixtures + `t-*.json` specs minus manual zones: renders
+1320x770, asserts Entry/SL/`TP … 1:2.0R`/BOS/Supply/LH1..LH3 present,
+no two label rects intersect, no label rect intersects the price-axis
+label area, every label inside the plot, every trade chip >= 8 px
+before the axis numbers) and a `resolve_label_rect` unit test.
+
+```text
+$ cargo test --workspace             (in rust/)
+suites=33 passed=254 failed=0        (was 252; +2 new)
+  jfx_chart lib:        11 passed    (+1 resolve_label_rect unit test)
+  jfx_chart tests/chart.rs: 13 passed (+1 live label-collision test)
+
+$ cargo clippy --workspace -- -D warnings
+    Finished dev profile            (exit 0; also clean with --all-targets for jfx_chart)
+```
+
+Re-rendered with the CLI from `rust/` and force-added:
+
+```bash
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-EURUSD.json \
+  --bars ../migration/charts/live-EURUSD.json \
+  --out  ../migration/charts/port-EURUSD.png   # 89835 bytes, 149 bars
+
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec ../migration/charts/t-XAUUSD.json \
+  --bars ../migration/charts/live-XAUUSD.json \
+  --out  ../migration/charts/port-XAUUSD.png   # 93091 bytes, 149 bars
+
+git add -f migration/charts/port-EURUSD.png migration/charts/port-XAUUSD.png
+```
+
+Both PNGs were opened next to `reference/*-hark.png` and iterated:
+all chips (incl. `TP … 1:2.0R`) sit fully inside the plot with a clear
+gap before the axis numbers, nothing is drawn over the numbers, and
+the EURUSD BOS label no longer runs into the Entry chip.

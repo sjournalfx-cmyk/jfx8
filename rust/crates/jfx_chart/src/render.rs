@@ -1260,29 +1260,59 @@ fn draw_classic(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<V
     encode_png(&rows, width, height)
 }
 
-/// Hark-style renderer: a faithful port of `hark_chart.py` (matplotlib)
-/// layout. `bars` is already the shown slice (last 110, see
-/// `render_with_detected`); the x domain runs `-1 .. e+16` where
-/// `e = n + 8`, so trade labels fit in the right extension and the price
-/// axis hugs the plot's right edge.
-fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
-    let width = spec
-        .width
-        .unwrap_or(1320)
-        .clamp(400, 2400);
+/// One hark label after placement (colour/bold/chip for the drawer).
+pub(crate) struct PlannedLabel {
+    pub text: String,
+    pub rect: LabelRect,
+    pub color: [u8; 3],
+    pub kind: &'static str,
+    pub bold: bool,
+    pub chip: bool,
+}
+
+/// Hark geometry + label plan shared by `draw_hark` and
+/// `jfx_chart::hark_label_layout`, so asserted rects are the drawn rects.
+pub(crate) struct HarkPlan {
+    pub width: u32,
+    pub height: u32,
+    pub x0: f64,
+    pub x1: f64,
+    pub y0: f64,
+    pub y1: f64,
+    pub domain: f64,
+    pub p_lo: f64,
+    pub p_hi: f64,
+    pub axis_label_rect: LabelRect,
+    pub plot_rect: LabelRect,
+    pub labels: Vec<PlannedLabel>,
+}
+
+/// Minimum gap (final px) between a trade chip's right edge and the first
+/// price-axis number.
+const HARK_CHIP_AXIS_GAP: f64 = 8.0;
+
+/// Compute hark geometry and every label rectangle (collision-resolved).
+///
+/// The price axis is pushed right of the chips: tick numbers start at
+/// `x1 + 10`, chips must end by `x1 - 2` (fully inside the plot, gap
+/// `>= HARK_CHIP_AXIS_GAP` before the numbers), and when the longest
+/// trade chip would not fit in the script's 16-bar right extension the
+/// x domain is widened so the chip column starting at `e + 0.5` still
+/// fits. Trade/hline chips stack vertically among themselves; the
+/// in-plot labels (swing tags, Supply/Demand, BOS, manual trend/marker
+/// labels) are then placed with `resolve_label_rect` against the chips
+/// and each other.
+pub(crate) fn plan_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<HarkPlan> {
+    let width = spec.width.unwrap_or(1320).clamp(400, 2400);
     let height = spec.height.unwrap_or(770).clamp(300, 1600);
     let (fw, fh) = (width as i32, height as i32);
-    let mut canvas = Canvas::new(fw * SS, fh * SS, HARK_BG);
     let n = bars.len();
     if n == 0 {
         return Err(ChartError::Render("no finite prices".into()));
     }
     let nf = n as f64;
-    let e_trade = nf + 8.0; // trade lines end (script: e = n + 8)
-    let domain = nf + 25.0; // xlim -1 .. e+16  =>  width n+25
+    let e_trade = nf + 8.0;
 
-    // Price range: bars extended to include trade entry/SL/TP (script:
-    // lows = min(bar lows, tp), highs = max(bar highs, sl)), padded 5%.
     let mut p_lo = f64::INFINITY;
     let mut p_hi = f64::NEG_INFINITY;
     for b in bars {
@@ -1312,7 +1342,345 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
     p_lo -= pad;
     p_hi += pad;
 
-    // Price ticks (matplotlib-like steps).
+    let step = nice_step_hark(p_hi - p_lo, 6.0);
+    let mut tick_w = 0.0f64;
+    let mut tick = (p_lo / step).ceil() * step;
+    while tick <= p_hi + step * 1e-9 {
+        tick_w = tick_w.max(Canvas::text_width_final(&fmt_price(&spec.symbol, tick), 1));
+        tick += step;
+    }
+
+    let x0 = 12.0;
+    // Tick numbers: 10 px gap after the plot edge, 6 px canvas margin.
+    let margin_right = tick_w + 16.0;
+    let x1 = fw as f64 - margin_right;
+    let y0 = 58.0;
+    let y1 = fh as f64 - 32.0;
+    let axis_label_x = x1 + 10.0;
+    let axis_label_rect = LabelRect {
+        x: axis_label_x,
+        y: y0,
+        w: tick_w,
+        h: y1 - y0,
+    };
+    let plot_rect = LabelRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    };
+    // Chips end inside the plot; the gap to the axis numbers is then
+    // (x1 + 10) - (x1 - 2) = 12 px >= HARK_CHIP_AXIS_GAP.
+    let chip_right_max = (x1 - 2.0).max(x0 + 2.0);
+
+    // Trade chip texts/widths first: they size the right extension.
+    let mut trade_chips: Vec<(String, [u8; 3], f64)> = Vec::new();
+    for a in &spec.annotations {
+        if let Annotation::Trade {
+            entry,
+            stop_loss,
+            take_profit,
+            label,
+            ..
+        } = a
+        {
+            let (entry_t, sl_t, tp_t) = crate::trade_label_texts_hark(
+                &spec.symbol,
+                *entry,
+                *stop_loss,
+                *take_profit,
+                label.as_deref(),
+            );
+            let y_for = |price: f64| y1 - (price - p_lo) / (p_hi - p_lo) * (y1 - y0);
+            trade_chips.push((entry_t, HARK_ENTRY, y_for(*entry)));
+            trade_chips.push((sl_t, DOWN, y_for(*stop_loss)));
+            trade_chips.push((tp_t, UP, y_for(*take_profit)));
+        }
+    }
+    let max_chip_w = trade_chips
+        .iter()
+        .map(|(t, _, _)| chip_size(t, 1).0)
+        .fold(0.0f64, f64::max);
+    let mut domain = nf + 25.0; // xlim -1 .. e+16 => width n+25
+    if max_chip_w > 0.0 {
+        let denom = chip_right_max - max_chip_w - x0;
+        if denom > 20.0 {
+            let needed = ((e_trade + 1.5) * (x1 - x0) / denom).ceil();
+            domain = domain.max(needed);
+        }
+    }
+
+    let x_for_index = |idx: f64| x0 + (idx + 1.0) / domain * (x1 - x0);
+    let y_for_price = |price: f64| y1 - (price - p_lo) / (p_hi - p_lo) * (y1 - y0);
+    let t_first = bars.first().map(|b| b.time).unwrap_or(0);
+    let t_last = bars.last().map(|b| b.time).unwrap_or(1);
+    let spacing = if n > 1 {
+        ((t_last - t_first) as f64 / (n - 1) as f64).max(1.0)
+    } else {
+        1.0
+    };
+    let index_for_time = |time: i64| -> f64 { (time - t_first) as f64 / spacing };
+    let index_of_time = |time: i64| -> Option<f64> {
+        bars.iter()
+            .position(|b| b.time == time)
+            .map(|i| i as f64)
+    };
+
+    // Chips: trade chips share the column at e+0.5 (right-aligned to the
+    // limit only on a canvas too narrow for the widened domain); hline
+    // chips right-align to the same right edge. Stacked vertically so
+    // chips never overlap each other.
+    let mut chip_x = x_for_index(e_trade + 0.5);
+    if max_chip_w > 0.0 && chip_x + max_chip_w > chip_right_max {
+        chip_x = (chip_right_max - max_chip_w).max(x0 + 2.0);
+    }
+    let mut labels: Vec<PlannedLabel> = Vec::new();
+    for (text, color, cy) in &trade_chips {
+        let (w, h) = chip_size(text, 1);
+        labels.push(PlannedLabel {
+            text: text.clone(),
+            rect: LabelRect {
+                x: chip_x,
+                y: (cy - h / 2.0).clamp(y0 + 1.0, (y1 - h).max(y0 + 1.0)),
+                w,
+                h,
+            },
+            color: *color,
+            kind: "trade_chip",
+            bold: false,
+            chip: true,
+        });
+    }
+    for a in &spec.annotations {
+        if let Annotation::Hline { price, label, .. } = a {
+            let text = label
+                .clone()
+                .unwrap_or_else(|| fmt_price(&spec.symbol, *price));
+            let (w, h) = chip_size(&text, 1);
+            labels.push(PlannedLabel {
+                rect: LabelRect {
+                    x: (chip_right_max - w).max(x0 + 2.0),
+                    y: (y_for_price(*price) - h / 2.0)
+                        .clamp(y0 + 1.0, (y1 - h).max(y0 + 1.0)),
+                    w,
+                    h,
+                },
+                text,
+                color: HARK_BOS,
+                kind: "hline_chip",
+                bold: false,
+                chip: true,
+            });
+        }
+    }
+    if labels.len() > 1 {
+        let mut rects: Vec<LabelRect> = labels.iter().map(|l| l.rect).collect();
+        stack_label_rects(&mut rects, y0 + 2.0, y1 - 2.0, 2.0);
+        for (l, r) in labels.iter_mut().zip(rects.iter()) {
+            l.rect = *r;
+        }
+    }
+    // Defensive: no chip may cross `chip_right_max` (keeps the >= 8 px
+    // gap to the axis numbers even after stacking/clamping fallout).
+    debug_assert!(chip_right_max + 2.0 - HARK_CHIP_AXIS_GAP <= axis_label_x);
+    for l in &mut labels {
+        if l.rect.x1() > chip_right_max {
+            l.rect.x = (chip_right_max - l.rect.w).max(x0 + 2.0);
+        }
+    }
+
+    // Movable in-plot labels, in placement order: swing tags (tightly
+    // anchored to their swing), Supply/Demand, BOS, manual trend labels,
+    // markers. Each is resolved against the chips and already-placed
+    // labels, inside the plot inset by 2 px.
+    let text_h = GLYPH_H as f64 * 1.0 / SS as f64;
+    struct Movable {
+        text: String,
+        desired: LabelRect,
+        anchor: (f64, f64),
+        color: [u8; 3],
+        kind: &'static str,
+        bold: bool,
+    }
+    let mut movable: Vec<Movable> = Vec::new();
+    let tag_seq: &[crate::Swing] = if detected.trend.as_ref().is_some_and(|t| t.direction == "up") {
+        &detected.higher_lows
+    } else if !detected.lower_highs.is_empty() {
+        &detected.lower_highs
+    } else {
+        &detected.higher_lows
+    };
+    for swing in tag_seq {
+        if let Some(idx) = index_of_time(swing.time) {
+            let cx = x_for_index(idx);
+            let cy = y_for_price(swing.price);
+            let tw = Canvas::text_width_final(&swing.label, 1);
+            let desired = if swing.kind == "high" {
+                LabelRect { x: cx - tw / 2.0, y: cy - 20.0, w: tw, h: text_h }
+            } else {
+                LabelRect { x: cx - tw / 2.0, y: cy + 6.0, w: tw, h: text_h }
+            };
+            movable.push(Movable {
+                text: swing.label.clone(),
+                desired,
+                anchor: (cx, cy),
+                color: HARK_LH,
+                kind: "swing",
+                bold: true,
+            });
+        }
+    }
+    if spec.auto_zone {
+        if let Some(z) = &detected.zone {
+            if let Some(idx) = index_of_time(z.time) {
+                let down = z.kind == "supply";
+                let c = if down { DOWN } else { UP };
+                let label = if down { "Supply" } else { "Demand" };
+                let lx = x_for_index(idx + 3.0);
+                let tw = Canvas::text_width_final(label, 1);
+                let (desired, anchor) = if down {
+                    let zy_top = y_for_price(z.to_price.max(z.from_price));
+                    (
+                        LabelRect { x: lx, y: zy_top - 16.0, w: tw, h: text_h },
+                        (lx, zy_top),
+                    )
+                } else {
+                    let zy_bot = y_for_price(z.to_price.min(z.from_price));
+                    (
+                        LabelRect { x: lx, y: zy_bot + 2.0, w: tw, h: text_h },
+                        (lx, zy_bot),
+                    )
+                };
+                movable.push(Movable {
+                    text: label.to_string(),
+                    desired,
+                    anchor,
+                    color: c,
+                    kind: if down { "supply" } else { "demand" },
+                    bold: false,
+                });
+            }
+        }
+    }
+    if let Some(bos) = &detected.bos {
+        if let (Some(j), Some(k)) = (index_of_time(bos.swing_time), index_of_time(bos.time)) {
+            let by = y_for_price(bos.swing_price);
+            if by >= y0 && by <= y1 {
+                let text = format!("BOS {}", fmt_price(&spec.symbol, bos.swing_price));
+                let tw = Canvas::text_width_final(&text, 1);
+                movable.push(Movable {
+                    desired: LabelRect {
+                        x: x_for_index(k + 3.5),
+                        y: by - 7.0,
+                        w: tw,
+                        h: text_h,
+                    },
+                    anchor: (x_for_index(k + 3.0), by),
+                    text,
+                    color: HARK_BOS,
+                    kind: "bos",
+                    bold: false,
+                });
+                let _ = j;
+            }
+        }
+    }
+    for a in &spec.annotations {
+        match a {
+            Annotation::Trendline {
+                points,
+                label: Some(text),
+                ..
+            } => {
+                let bx = x_for_index(index_for_time(points[1].time));
+                let by = y_for_price(points[1].price);
+                let (w, h) = chip_size(text, 1);
+                movable.push(Movable {
+                    desired: LabelRect { x: bx - w, y: by - h - 4.0, w, h },
+                    anchor: (bx, by),
+                    text: text.clone(),
+                    color: HARK_LAVENDER,
+                    kind: "trend",
+                    bold: false,
+                });
+            }
+            Annotation::Marker { time, price, text, color } => {
+                let mx = x_for_index(index_for_time(*time)).clamp(x0, x1);
+                let my = y_for_price(*price).clamp(y0, y1);
+                let tw = Canvas::text_width_final(text, 1);
+                movable.push(Movable {
+                    desired: LabelRect {
+                        x: mx - tw / 2.0,
+                        y: (my - 20.0).max(y0 + 2.0),
+                        w: tw,
+                        h: text_h,
+                    },
+                    anchor: (mx, my),
+                    text: text.clone(),
+                    color: col(color, HARK_LH),
+                    kind: "marker",
+                    bold: true,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let bounds = LabelRect {
+        x: x0 + 2.0,
+        y: y0 + 2.0,
+        w: (x1 - x0 - 4.0).max(0.0),
+        h: (y1 - y0 - 4.0).max(0.0),
+    };
+    let mut obstacles: Vec<LabelRect> = labels.iter().map(|l| l.rect).collect();
+    for m in movable {
+        let rect = crate::resolve_label_rect(&m.desired, m.anchor, &obstacles, bounds, 2.0);
+        obstacles.push(rect);
+        labels.push(PlannedLabel {
+            text: m.text,
+            rect,
+            color: m.color,
+            kind: m.kind,
+            bold: m.bold,
+            chip: false,
+        });
+    }
+
+    Ok(HarkPlan {
+        width,
+        height,
+        x0,
+        x1,
+        y0,
+        y1,
+        domain,
+        p_lo,
+        p_hi,
+        axis_label_rect,
+        plot_rect,
+        labels,
+    })
+}
+
+/// Hark-style renderer: a faithful port of `hark_chart.py` (matplotlib)
+/// layout. `bars` is already the shown slice (last 110, see
+/// `render_with_detected`); the x domain runs `-1 .. e+16` where
+/// `e = n + 8` (widened when a mono-font trade chip needs more room, see
+/// `plan_hark`), so trade chips sit inside the plot, clear of the
+/// price-axis numbers, and in-plot labels are collision-resolved.
+fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<u8>> {
+    let plan = plan_hark(spec, bars, detected)?;
+    let (width, height) = (plan.width, plan.height);
+    let (fw, _fh) = (width as i32, height as i32);
+    let mut canvas = Canvas::new(fw * SS, height as i32 * SS, HARK_BG);
+    let n = bars.len();
+    let nf = n as f64;
+    let e_trade = nf + 8.0; // trade lines end (script: e = n + 8)
+    let domain = plan.domain;
+    let (p_lo, p_hi) = (plan.p_lo, plan.p_hi);
+    let (x0, x1, y0, y1) = (plan.x0, plan.x1, plan.y0, plan.y1);
+
+    // Price ticks (matplotlib-like steps), from the planned range/axis.
     let step = nice_step_hark(p_hi - p_lo, 6.0);
     let mut ticks: Vec<(f64, String)> = Vec::new();
     let mut tick = (p_lo / step).ceil() * step;
@@ -1320,16 +1688,6 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
         ticks.push((tick, fmt_price(&spec.symbol, tick)));
         tick += step;
     }
-    let tick_w = ticks
-        .iter()
-        .map(|(_, l)| Canvas::text_width_final(l, 1))
-        .fold(0.0f64, f64::max);
-
-    let x0 = 12.0;
-    let margin_right = tick_w + 12.0; // price numbers hug the plot edge
-    let x1 = fw as f64 - margin_right;
-    let y0 = 58.0;
-    let y1 = fh as f64 - 32.0;
 
     let x_for_index = |idx: f64| x0 + (idx + 1.0) / domain * (x1 - x0);
     let y_for_price = |price: f64| {
@@ -1378,44 +1736,16 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
     );
     canvas.text(12.0, 40.0, &subtitle, 1, HARK_MUTED, false, Align::Left);
 
-    // Trade chip rects (precomputed so a price tick label that would be
-    // hidden under a chip is skipped instead of half-covered).
-    let sx_trade = x_for_index(n.saturating_sub(18) as f64);
-    let chip_rect_for = |text: &str, cy: f64| -> LabelRect {
-        let (w, h) = chip_size(text, 1);
-        let mut cx = x_for_index(e_trade + 0.5);
-        if cx + w > fw as f64 - 6.0 {
-            cx = (fw as f64 - 6.0 - w).max(sx_trade);
-        }
-        LabelRect {
-            x: cx,
-            y: (cy - h / 2.0).clamp(y0 + 1.0, (y1 - h).max(y0 + 1.0)),
-            w,
-            h,
-        }
-    };
-    let mut chip_rects: Vec<LabelRect> = Vec::new();
-    for a in &spec.annotations {
-        if let Annotation::Trade {
-            entry,
-            stop_loss,
-            take_profit,
-            label,
-            ..
-        } = a
-        {
-            let (entry_t, sl_t, tp_t) = crate::trade_label_texts_hark(
-                &spec.symbol,
-                *entry,
-                *stop_loss,
-                *take_profit,
-                label.as_deref(),
-            );
-            chip_rects.push(chip_rect_for(&entry_t, y_for_price(*entry)));
-            chip_rects.push(chip_rect_for(&sl_t, y_for_price(*stop_loss)));
-            chip_rects.push(chip_rect_for(&tp_t, y_for_price(*take_profit)));
-        }
-    }
+    // Planned chip rects (collision-free, clear of the axis numbers):
+    // a price tick label that would be hidden under a chip is skipped
+    // instead of half-covered (defensive; the plan keeps chips >= 8 px
+    // clear of the axis label area, so this should not trigger).
+    let chip_rects: Vec<LabelRect> = plan
+        .labels
+        .iter()
+        .filter(|l| l.chip)
+        .map(|l| l.rect)
+        .collect();
 
     // Grid: horizontal at price ticks, vertical every 18 bars.
     for (tick, label) in &ticks {
@@ -1424,13 +1754,13 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
             canvas.line(x0, ty, x1, ty, HARK_GRID, 1.0, LineStyle::Solid);
             if spec.price_axis_right {
                 let label_rect = LabelRect {
-                    x: x1 + 6.0,
+                    x: x1 + 10.0,
                     y: ty - 7.0,
                     w: Canvas::text_width_final(label, 1),
                     h: 14.0,
                 };
                 if !chip_rects.iter().any(|r| label_rect.overlaps(r, 0.0)) {
-                    canvas.text(x1 + 6.0, ty - 7.0, label, 1, HARK_TEXT, false, Align::Left);
+                    canvas.text(x1 + 10.0, ty - 7.0, label, 1, HARK_TEXT, false, Align::Left);
                 }
             } else {
                 canvas.text(x0 - 6.0, ty - 7.0, label, 1, HARK_TEXT, false, Align::Right);
@@ -1517,15 +1847,9 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
                 if zy_bot > zy_top && zx1 > zx0 {
                     canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, 0.18);
                 }
-                let label = if down { "Supply" } else { "Demand" };
-                // +3 bars (script: +1) so the label clears the LH3/HL3 tag
-                // in the wider bitmap font.
-                let lx = x_for_index(idx + 3.0);
-                if down {
-                    canvas.text(lx, zy_top - 16.0, label, 1, c, false, Align::Left);
-                } else {
-                    canvas.text(lx, zy_bot + 2.0, label, 1, c, false, Align::Left);
-                }
+                // Supply/Demand text is drawn from the label plan
+                // (idx + 3 bars in plan_hark, collision-resolved).
+                let _ = c;
             }
         }
     }
@@ -1558,26 +1882,7 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
         }
     }
 
-    // LH1..3 / HL1..3 tags only (script annotate, bold orange, offset 8pt).
-    let tag_seq: &[crate::Swing] = if detected.trend.as_ref().is_some_and(|t| t.direction == "up")
-    {
-        &detected.higher_lows
-    } else if !detected.lower_highs.is_empty() {
-        &detected.lower_highs
-    } else {
-        &detected.higher_lows
-    };
-    for swing in tag_seq {
-        if let Some(idx) = index_of_time(swing.time) {
-            let cx = x_for_index(idx);
-            let cy = y_for_price(swing.price);
-            if swing.kind == "high" {
-                canvas.text(cx, cy - 20.0, &swing.label, 1, HARK_LH, true, Align::Center);
-            } else {
-                canvas.text(cx, cy + 6.0, &swing.label, 1, HARK_LH, true, Align::Center);
-            }
-        }
-    }
+    // LH1..3 / HL1..3 tags are drawn from the label plan (below).
 
     // BOS: orange dashed segment swing -> break+3, label "BOS <price>".
     if let Some(bos) = &detected.bos {
@@ -1587,16 +1892,8 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
                 let bx0 = x_for_index(j);
                 let bx1 = x_for_index(k + 3.0).min(x1);
                 canvas.line(bx0, by, bx1, by, HARK_BOS, 1.4, LineStyle::Dashed);
-                let label = format!("BOS {}", fmt_price(&spec.symbol, bos.swing_price));
-                canvas.text(
-                    x_for_index(k + 3.5),
-                    by - 7.0,
-                    &label,
-                    1,
-                    HARK_BOS,
-                    false,
-                    Align::Left,
-                );
+                // BOS text is drawn from the label plan (collision-resolved
+                // against the trade chips, e.g. a BOS level at the entry).
             }
         }
     }
@@ -1642,23 +1939,7 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
                 if hy >= y0 && hy <= y1 {
                     canvas.line(x0, hy, x1, hy, c, 1.2, *style);
                 }
-                let text = label
-                    .clone()
-                    .unwrap_or_else(|| fmt_price(&spec.symbol, *price));
-                let (w, h) = chip_size(&text, 1);
-                let mut rect = LabelRect {
-                    x: (fw as f64 - 6.0 - w).max(x0),
-                    y: hy - h / 2.0,
-                    w,
-                    h,
-                };
-                if rect.y < y0 {
-                    rect.y = y0 + 2.0;
-                }
-                if rect.y1() > y1 {
-                    rect.y = (y1 - h).max(y0 + 2.0);
-                }
-                canvas.chip_bordered(&rect, &text, c, HARK_BG);
+                let _ = label; // chip drawn from the label plan
             }
             Annotation::Marker {
                 time,
@@ -1673,7 +1954,7 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
                 canvas.line(mx + 4.0, my, mx, my + 4.0, c, 1.6, LineStyle::Solid);
                 canvas.line(mx, my + 4.0, mx - 4.0, my, c, 1.6, LineStyle::Solid);
                 canvas.line(mx - 4.0, my, mx, my - 4.0, c, 1.6, LineStyle::Solid);
-                canvas.text(mx, (my - 20.0).max(y0), text, 1, c, true, Align::Center);
+                let _ = text; // text drawn from the label plan
             }
             _ => {}
         }
@@ -1702,25 +1983,45 @@ fn draw_hark(spec: &ChartSpec, bars: &[Bar], detected: &Detected) -> Result<Vec<
             canvas.line(sx, ey, ex, ey, HARK_ENTRY, 1.2, LineStyle::Solid);
             canvas.line(sx, sy, ex, sy, DOWN, 1.2, LineStyle::Dashed);
             canvas.line(sx, ty, ex, ty, UP, 1.2, LineStyle::Dashed);
-            let (entry_t, sl_t, tp_t) =
-                crate::trade_label_texts_hark(&spec.symbol, *entry, *stop_loss, *take_profit, label.as_deref());
-            for (text, c, price_y) in [
-                (entry_t, HARK_ENTRY, ey),
-                (sl_t, DOWN, sy),
-                (tp_t, UP, ty),
-            ] {
-                let rect = chip_rect_for(&text, price_y);
-                canvas.chip_bordered(&rect, &text, c, HARK_BG);
-            }
+            let _ = label; // chips drawn from the label plan (below)
         }
     }
 
-    // Date tick labels (every 18 bars, "DD Mon HH:MM" UTC).
+    // Planned labels last (on top of candles/lines): plain in-plot
+    // labels first (BOS/Supply/swing/trend/marker, collision-resolved),
+    // then bordered chips (trade/hline) inside the plot, clear of the
+    // price-axis numbers.
+    for l in plan.labels.iter().filter(|l| !l.chip) {
+        canvas.text(
+            l.rect.x,
+            l.rect.y,
+            &l.text,
+            1,
+            l.color,
+            l.bold,
+            Align::Left,
+        );
+    }
+    for l in plan.labels.iter().filter(|l| l.chip) {
+        canvas.chip_bordered(&l.rect, &l.text, l.color, HARK_BG);
+    }
+
+    // Date tick labels (every 18 bars, "DD Mon HH:MM" UTC). The mono
+    // bitmap labels are wider than the reference font, so a label that
+    // would run into its neighbour is skipped (the grid line stays).
+    let mut prev_date_rect: Option<LabelRect> = None;
     for &idx in &x_tick_indices {
         if let Some(bar) = bars.get(idx) {
             let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(bar.time, 0)
                 .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
             let label = dt.format("%d %b %H:%M").to_string();
+            let lw = Canvas::text_width_final(&label, 1);
+            let lx = (x_for_index(idx as f64) - lw / 2.0).clamp(1.0, (fw as f64 - lw - 1.0).max(1.0));
+            let rect = LabelRect { x: lx, y: y1 + 8.0, w: lw, h: 14.0 };
+            if prev_date_rect.is_some_and(|pr| rect.overlaps(&pr, 4.0)) {
+                continue;
+            }
+            prev_date_rect = Some(rect);
             canvas.text(
                 x_for_index(idx as f64),
                 y1 + 8.0,

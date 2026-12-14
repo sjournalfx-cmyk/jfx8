@@ -363,6 +363,120 @@ pub fn stack_label_rects(rects: &mut [LabelRect], y_min: f64, y_max: f64, min_ga
         }
     }
 }
+/// One label as drawn on the canvas (final pixels), for layout assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlottedLabel {
+    /// Label text (`Entry …`, `BOS …`, `LH1`, `Supply`, …).
+    pub text: String,
+    /// Rectangle the label occupies.
+    pub rect: LabelRect,
+    /// Label kind: `trade_chip`, `hline_chip`, `bos`, `supply`, `demand`,
+    /// `swing`, `trend`, `marker`.
+    pub kind: String,
+}
+
+/// Hark label layout: every plotted label, the price-axis label area and
+/// the plot rectangle, in final pixels (before the PNG is encoded).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarkLabelLayout {
+    /// All labels the hark renderer draws (trade chips included).
+    pub labels: Vec<PlottedLabel>,
+    /// Union area of the price tick numbers (must stay free of labels).
+    pub axis_label_rect: LabelRect,
+    /// Plot rectangle (labels/chips must lie fully inside it).
+    pub plot_rect: LabelRect,
+}
+
+/// Pick a collision-free position for one label near its anchor.
+///
+/// Candidates are generated around `desired` (above/below the anchor line,
+/// left of the anchor/line end, clear of each obstacle, and stepped
+/// vertically by label height + gap), clamped into `bounds`, and tried in
+/// order of increasing distance from `desired`. The first candidate that
+/// does not intersect any obstacle (expanded by `gap`) wins, so a label
+/// only moves as far as the collision forces it to. If every candidate
+/// collides, the least-colliding closest candidate is returned.
+pub fn resolve_label_rect(
+    desired: &LabelRect,
+    anchor: (f64, f64),
+    obstacles: &[LabelRect],
+    bounds: LabelRect,
+    gap: f64,
+) -> LabelRect {
+    let gap = gap.max(0.0);
+    let clamp_into = |mut r: LabelRect| -> LabelRect {
+        let max_x = (bounds.x1() - r.w).max(bounds.x);
+        r.x = r.x.clamp(bounds.x, max_x);
+        let max_y = (bounds.y1() - r.h).max(bounds.y);
+        r.y = r.y.clamp(bounds.y, max_y);
+        r
+    };
+    let mut xs: Vec<f64> = vec![
+        desired.x,
+        anchor.0 - desired.w - 4.0,
+        anchor.0 + 4.0,
+        desired.x - desired.w - 8.0,
+    ];
+    for obs in obstacles {
+        xs.push(obs.x - desired.w - 4.0);
+        xs.push(obs.x1() + 4.0);
+        xs.push(obs.x);
+        xs.push(obs.x1() - desired.w);
+    }
+    let step = desired.h + 4.0;
+    let mut ys: Vec<f64> = vec![
+        desired.y,
+        anchor.1 - desired.h / 2.0,
+        anchor.1 - desired.h - 4.0,
+        anchor.1 + 4.0,
+    ];
+    for k in 1..=4 {
+        ys.push(desired.y - step * k as f64);
+        ys.push(desired.y + step * k as f64);
+    }
+    for obs in obstacles {
+        ys.push(obs.y - desired.h - gap);
+        ys.push(obs.y1() + gap);
+    }
+    let mut candidates: Vec<LabelRect> = Vec::new();
+    for &x in &xs {
+        for &y in &ys {
+            let cand = clamp_into(LabelRect {
+                x,
+                y,
+                w: desired.w,
+                h: desired.h,
+            });
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+    }
+    // Prefer nudging vertically (above/below the anchor line, keeping the
+    // label's x at its line end) over shifting horizontally along it:
+    // horizontal moves are weighted 1.5x so an above/below placement wins
+    // unless it is much further away.
+    let dist = |c: &LabelRect| (c.x - desired.x).abs() * 1.5 + (c.y - desired.y).abs();
+    candidates.sort_by(|a, b| {
+        dist(a)
+            .partial_cmp(&dist(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for cand in &candidates {
+        if !obstacles.iter().any(|o| cand.overlaps(o, gap)) {
+            return *cand;
+        }
+    }
+    candidates
+        .iter()
+        .min_by_key(|c| {
+            let hits = obstacles.iter().filter(|o| c.overlaps(o, gap)).count();
+            (hits, (dist(c) * 1000.0) as i64)
+        })
+        .copied()
+        .unwrap_or_else(|| clamp_into(*desired))
+}
+
 /// Default output width (final pixels).
 pub const DEFAULT_WIDTH: u32 = 1200;
 /// Default output height (final pixels).
@@ -2058,6 +2172,38 @@ pub fn render_with_detected(spec: &ChartSpec, bars: &[Bar]) -> Result<(Vec<u8>, 
     }
 }
 
+/// Hark label layout for a spec + bars pair: the exact label rectangles
+/// `draw_hark` plots (after collision resolution), plus the price-axis
+/// label area and plot rectangle. Hark style only; classic specs are an
+/// `InvalidSpec` error. Shares its planning code with the renderer, so
+/// layout assertions on the result describe the rendered PNG.
+pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayout> {
+    if spec.style != ChartStyle::Hark {
+        return Err(ChartError::InvalidSpec(
+            "hark_label_layout requires style \"hark\"".into(),
+        ));
+    }
+    let bars = normalise_bars(bars);
+    validate(spec, &bars)?;
+    let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
+    let shown = &bars[start..];
+    let detected = detect_hark(shown, spec.effective_lookback());
+    let plan = render::plan_hark(spec, shown, &detected)?;
+    Ok(HarkLabelLayout {
+        labels: plan
+            .labels
+            .iter()
+            .map(|l| PlottedLabel {
+                text: l.text.clone(),
+                rect: l.rect,
+                kind: l.kind.to_string(),
+            })
+            .collect(),
+        axis_label_rect: plan.axis_label_rect,
+        plot_rect: plan.plot_rect,
+    })
+}
+
 /// Risk:reward ratio of a trade plan (`|tp-entry| / |entry-sl|`).
 #[must_use]
 pub fn reward_risk(entry: f64, stop_loss: f64, take_profit: f64) -> f64 {
@@ -2112,6 +2258,26 @@ mod tests {
             });
         }
         bars
+    }
+
+    #[test]
+    fn resolve_label_rect_avoids_obstacle_near_anchor() {
+        // A label desired on top of a chip (the EURUSD BOS-vs-Entry case)
+        // must land clear of the chip, inside the bounds, near its anchor.
+        let desired = LabelRect { x: 880.0, y: 493.0, w: 99.0, h: 14.0 };
+        let chip = LabelRect { x: 970.0, y: 491.0, w: 127.0, h: 18.0 };
+        let bounds = LabelRect { x: 14.0, y: 60.0, w: 1220.0, h: 676.0 };
+        let moved = resolve_label_rect(&desired, (875.0, 500.0), &[chip], bounds, 2.0);
+        assert!(!moved.overlaps(&chip, 0.0), "label still on chip: {moved:?}");
+        assert!(
+            moved.x >= bounds.x && moved.y >= bounds.y && moved.x1() <= bounds.x1() && moved.y1() <= bounds.y1(),
+            "label out of bounds: {moved:?}"
+        );
+        let shift = (moved.x - desired.x).abs() + (moved.y - desired.y).abs();
+        assert!(shift < 120.0, "label moved too far from its line: {shift} -> {moved:?}");
+        // No obstacle: the desired rect is kept exactly.
+        let free = resolve_label_rect(&desired, (875.0, 500.0), &[], bounds, 2.0);
+        assert_eq!(free, desired);
     }
 
     #[test]

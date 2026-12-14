@@ -416,6 +416,108 @@ fn hark_render_uses_last_110_and_t_specs() {
 }
 
 #[test]
+fn hark_live_labels_never_collide_or_cover_axis() {
+    use jfx_chart::LabelRect;
+    // Both live fixtures with their t-*.json specs (manual zones dropped,
+    // trade annotation kept): render, then assert on the exact label
+    // rectangles the renderer plots (shared plan code).
+    for (bars_file, spec_file) in [
+        ("live-EURUSD.json", "t-EURUSD.json"),
+        ("live-XAUUSD.json", "t-XAUUSD.json"),
+    ] {
+        let bars = live_bars(bars_file);
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../migration/charts")
+            .join(spec_file);
+        let spec_raw = std::fs::read_to_string(&spec_path).expect("t-spec");
+        let spec_value: serde_json::Value = serde_json::from_str(&spec_raw).expect("spec json");
+        let anns = spec_value["annotations"].as_array().expect("annotations");
+        assert!(
+            anns.iter().all(|a| a["type"] != "zone"),
+            "{spec_file}: manual zones must be dropped"
+        );
+        let spec = ChartSpec::from_json_value(&spec_value).expect("spec parses");
+        assert_eq!(spec.style, jfx_chart::ChartStyle::Hark);
+        let (png, _detected) =
+            jfx_chart::render_with_detected(&spec, &bars).expect("hark render");
+        assert_eq!(png_dims(&png), (1320, 770), "{spec_file}");
+        let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("label layout");
+        let labels = &layout.labels;
+        eprintln!(
+            "{spec_file} axis={:?} plot={:?}",
+            layout.axis_label_rect, layout.plot_rect
+        );
+        for l in labels {
+            eprintln!("  {} {:?} {:?}", l.kind, l.text, l.rect);
+        }
+        // Expected labels are all present: Entry/SL/TP chips (TP carries
+        // the R multiple), BOS, Supply and LH1..LH3.
+        let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.starts_with("Entry ")), "{spec_file}: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("SL ")), "{spec_file}: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("TP ") && t.contains("1:2.0R")),
+            "{spec_file}: TP chip with 1:2.0R missing: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.starts_with("BOS ")), "{spec_file}: {texts:?}");
+        assert!(texts.contains(&"Supply"), "{spec_file}: {texts:?}");
+        for tag in ["LH1", "LH2", "LH3"] {
+            assert!(texts.contains(&tag), "{spec_file}: {tag} missing in {texts:?}");
+        }
+        assert_eq!(
+            labels.iter().filter(|l| l.kind == "trade_chip").count(),
+            3,
+            "{spec_file}: {labels:?}"
+        );
+
+        let plot: LabelRect = layout.plot_rect;
+        let axis: LabelRect = layout.axis_label_rect;
+        for l in labels {
+            // Nothing overlaps the price-axis numbers...
+            assert!(
+                !l.rect.overlaps(&axis, 0.0),
+                "{spec_file}: label {:?} ({}) overlaps axis area {axis:?}",
+                l.text, l.kind
+            );
+            // ...every label lies fully inside the plot...
+            assert!(
+                l.rect.x >= plot.x - 1e-9
+                    && l.rect.y >= plot.y - 1e-9
+                    && l.rect.x1() <= plot.x1() + 1e-9
+                    && l.rect.y1() <= plot.y1() + 1e-9,
+                "{spec_file}: label {:?} ({}) escapes plot {plot:?}: {:?}",
+                l.text, l.kind, l.rect
+            );
+            // ...and every trade chip ends at least 8 px before the
+            // first axis number.
+            if l.kind == "trade_chip" {
+                let gap = axis.x - l.rect.x1();
+                assert!(
+                    gap >= 8.0 - 1e-9,
+                    "{spec_file}: chip {:?} only {gap} px before axis numbers",
+                    l.text
+                );
+            }
+        }
+        // No two label rectangles intersect.
+        for i in 0..labels.len() {
+            for j in (i + 1)..labels.len() {
+                assert!(
+                    !labels[i].rect.overlaps(&labels[j].rect, 0.0),
+                    "{spec_file}: labels {:?} ({}) and {:?} ({}) intersect: {:?} vs {:?}",
+                    labels[i].text,
+                    labels[i].kind,
+                    labels[j].text,
+                    labels[j].kind,
+                    labels[i].rect,
+                    labels[j].rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn classic_style_is_unchanged_default_lookback() {
     let spec = ChartSpec::from_json_value(&serde_json::json!({
         "symbol": "EURUSD", "timeframe": "H1", "auto": true, "style": "classic"
