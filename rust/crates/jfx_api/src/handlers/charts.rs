@@ -329,6 +329,19 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
             }
         },
     };
+    let legend = match get("legend") {
+        None => false,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                return Err(bad_request(
+                    "invalid_spec",
+                    "legend must be true or false.",
+                ));
+            }
+        },
+    };
     let mut spec = ChartSpec {
         symbol: get("symbol").unwrap_or_default(),
         timeframe: get("timeframe").unwrap_or_else(|| "H1".to_string()),
@@ -350,6 +363,7 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
         },
         swing_labels,
         auto_zone,
+        legend,
         lookback,
         annotations: Vec::new(),
         bars: None,

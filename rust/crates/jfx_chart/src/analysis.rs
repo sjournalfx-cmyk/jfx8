@@ -55,7 +55,8 @@ impl AnalysisMethod {
         }
     }
 
-    /// True for the two full methods (numbered badges + legend rendered).
+    /// True for the two full methods (explained shapes/trade rendered;
+    /// numbered badges + legend only with `"legend": true`).
     #[must_use]
     pub fn is_explained(&self) -> bool {
         matches!(self, Self::PriceAction | Self::Smc)

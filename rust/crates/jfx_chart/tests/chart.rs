@@ -73,6 +73,7 @@ fn full_spec() -> ChartSpec {
         auto: jfx_chart::AutoSpec::On { lookback: 3 },
         swing_labels: jfx_chart::SwingLabels::Key,
         auto_zone: true,
+        legend: false,
         lookback: None,
         annotations: vec![
             Annotation::Trendline {
@@ -601,8 +602,11 @@ fn explained_price_action_on_live_gbpusd() {
     }))
     .expect("default spec");
     assert_eq!(default_spec.method, jfx_chart::AnalysisMethod::SmcLite);
+    assert!(!default_spec.legend, "legend defaults off");
     let bad = ChartSpec::from_json_value(&serde_json::json!({"method": "astrology"}));
     assert!(bad.is_err(), "bad method must be rejected: {bad:?}");
+    let bad_legend = ChartSpec::from_json_value(&serde_json::json!({"legend": "yes"}));
+    assert!(bad_legend.is_err(), "non-boolean legend must be rejected: {bad_legend:?}");
 }
 
 #[test]
@@ -647,15 +651,135 @@ fn explained_smc_on_live_usdjpy_scaled() {
     assert_eq!(pick.bar_index, ev.break_idx - 1);
 }
 
+/// Height reserved below the plot for the date labels (old layout): the
+/// plot bottom is `height - 32` when no legend panel is reserved.
+const PLOT_BOTTOM_MARGIN: f64 = 32.0;
+
+/// Explained-method spec on the live GBPUSD fixture (`legend` opt-in is
+/// off unless the JSON sets it).
+fn explained_gbpusd_spec(extra: serde_json::Value) -> ChartSpec {
+    let mut value = serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "hark",
+        "method": "price_action", "auto": true, "width": 1320, "height": 950
+    });
+    if let serde_json::Value::Object(map) = extra {
+        value.as_object_mut().expect("spec object").extend(map);
+    }
+    ChartSpec::from_json_value(&value).expect("spec parses")
+}
+
+#[test]
+fn legend_off_by_default_plot_uses_full_height_and_no_badges() {
+    use jfx_chart::LabelRect;
+    let bars = live_bars("live-GBPUSD.json");
+    let spec = explained_gbpusd_spec(serde_json::json!({}));
+    assert!(!spec.legend, "legend must default off");
+    let (_png, _detected, analysis) =
+        jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+    // Full reasons stay in the JSON analysis even with the legend off.
+    assert!(!analysis.objects.is_empty());
+    assert_reasons_cite_bars(&analysis);
+    assert_eq!(analysis.objects[0].id, 1);
+
+    let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("layout");
+    let badges: Vec<_> = layout
+        .labels
+        .iter()
+        .filter(|l| l.kind == "explain_badge")
+        .collect();
+    assert!(badges.is_empty(), "no numbered badges by default: {badges:?}");
+    // Plot bottom == old (pre-legend) layout: height - 32, no panel reserved.
+    assert_eq!(
+        layout.plot_rect.y1(),
+        950.0 - PLOT_BOTTOM_MARGIN,
+        "plot: {:?}",
+        layout.plot_rect
+    );
+    // No-overlap guarantees still hold for the remaining labels.
+    let plot: LabelRect = layout.plot_rect;
+    for i in 0..layout.labels.len() {
+        for j in (i + 1)..layout.labels.len() {
+            assert!(
+                !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 0.0),
+                "labels {:?} and {:?} intersect",
+                layout.labels[i].text,
+                layout.labels[j].text
+            );
+        }
+        let l = &layout.labels[i];
+        assert!(
+            l.rect.x >= plot.x - 1e-9
+                && l.rect.y >= plot.y - 1e-9
+                && l.rect.x1() <= plot.x1() + 1e-9
+                && l.rect.y1() <= plot.y1() + 1e-9,
+            "label {:?} escapes plot: {:?}",
+            l.text,
+            l.rect
+        );
+        assert!(
+            !l.rect.overlaps(&layout.axis_label_rect, 0.0),
+            "label {:?} covers axis numbers",
+            l.text
+        );
+    }
+}
+
+#[test]
+fn legend_true_restores_badges_and_panel() {
+    let bars = live_bars("live-GBPUSD.json");
+    let spec = explained_gbpusd_spec(serde_json::json!({ "legend": true }));
+    assert!(spec.legend);
+    let (_png, _detected, analysis) =
+        jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+    let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("layout");
+    let badges: Vec<_> = layout
+        .labels
+        .iter()
+        .filter(|l| l.kind == "explain_badge")
+        .collect();
+    assert_eq!(
+        badges.len(),
+        analysis.objects.len(),
+        "one badge per analysed object when legend is on: {badges:?}"
+    );
+    // The panel is reserved under the plot: plot bottom sits above the old
+    // layout bottom, leaving header + one 15px line per object (+ padding).
+    let expected_h = ((1 + analysis.objects.len()) as f64 * 15.0 + 10.0).min(240.0);
+    let expected_bottom = 950.0 - PLOT_BOTTOM_MARGIN - expected_h - 4.0;
+    assert!(
+        (layout.plot_rect.y1() - expected_bottom).abs() < 1e-9,
+        "legend plot bottom {} != expected {expected_bottom} (plot {:?})",
+        layout.plot_rect.y1(),
+        layout.plot_rect
+    );
+    assert!(expected_bottom < 950.0 - PLOT_BOTTOM_MARGIN);
+    for l in &badges {
+        assert!(plot_contains(&layout.plot_rect, l.rect), "badge escapes plot");
+    }
+    for i in 0..layout.labels.len() {
+        for j in (i + 1)..layout.labels.len() {
+            assert!(
+                !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 0.0),
+                "labels {:?} and {:?} intersect",
+                layout.labels[i].text,
+                layout.labels[j].text
+            );
+        }
+    }
+}
+
+fn plot_contains(plot: &jfx_chart::LabelRect, rect: jfx_chart::LabelRect) -> bool {
+    rect.x >= plot.x - 1e-9
+        && rect.y >= plot.y - 1e-9
+        && rect.x1() <= plot.x1() + 1e-9
+        && rect.y1() <= plot.y1() + 1e-9
+}
+
 #[test]
 fn explained_badges_never_overlap_in_layout() {
     use jfx_chart::LabelRect;
     let bars = live_bars("live-GBPUSD.json");
-    let spec = ChartSpec::from_json_value(&serde_json::json!({
-        "symbol": "GBPUSD", "timeframe": "H1", "style": "hark",
-        "method": "price_action", "auto": true, "width": 1320, "height": 950
-    }))
-    .expect("spec parses");
+    let spec = explained_gbpusd_spec(serde_json::json!({ "legend": true }));
     let (_png, _detected, analysis) =
         jfx_chart::render_with_analysis(&spec, &bars).expect("render");
     let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("layout");

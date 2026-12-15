@@ -216,6 +216,7 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 Query params: `symbol` (required), `timeframe=H1`, `count=120`,
 `style=hark|classic` (default `hark`; invalid → `400 invalid_spec`),
 `method=price_action|smc` (absent = legacy `smc_lite`; invalid →
+`400 invalid_spec`), `legend=true|false` (default `false`; invalid →
 `400 invalid_spec`), `auto=true` (default on GET; `auto=false` disables),
 `lookback`, `swingLabels=key|all|none`, `autoZone=true|false`,
 `format=png|json`, `title`, `width`, `height`, `isDemo`, `accountId`,
@@ -225,12 +226,19 @@ Query params: `symbol` (required), `timeframe=H1`, `count=120`,
 
 Accepted values: `"price_action"`, `"smc"`, and absent/`"smc_lite"`
 (default, legacy behaviour). The response JSON (`"format": "json"`) gains
-top-level `"method"` and `"analysis"`; the PNG for a full method draws a
-numbered badge (disc with the object id) on every analysed object plus a
-legend panel under the plot (`id → short reason`, ≤ 90 chars — the full
-reason stays in JSON). The CLI mirrors this with `--explain out.json`
-(writes the analysis object) and `--scale <factor>` (fixture-loader price
-scaling only). Analysis only — it never places orders.
+top-level `"method"` and `"analysis"`. By default the PNG shows **no text
+under the plot and no numbered markers** — the plot uses the full image
+height (as in the legacy layout); the full reasons live in the JSON
+`analysis` (and CLI `--explain`), where agents read them. Set
+`"legend": true` to opt back into the old rendering: a numbered badge
+(disc with the object id) on every analysed object plus a legend panel
+under the plot (`id → short reason`, ≤ 90 chars; the full reason still
+stays in JSON). The flag defaults to `false`, is accepted on POST bodies
+and as the `legend` GET query param (`legend=true|false`; invalid →
+`400 invalid_spec`), and never changes the JSON `analysis`. The CLI
+mirrors this with `--explain out.json` (writes the analysis object) and
+`--scale <factor>` (fixture-loader price scaling only). Analysis only —
+it never places orders.
 
 ```json
 {
@@ -298,5 +306,5 @@ to a file; `--scale <factor>` multiplies loaded OHLC prices (fixture
 loader only, e.g. `--scale 0.01` for the captured USDJPY fixture whose
 candles came back 100× too large — see `migration/CHARTS-REPORT.md`).
 Specs mirror the POST body above (`symbol`, `timeframe`, `title`,
-`style`, `method`, `auto`, `swingLabels`, `autoZone`, `annotations`,
-`width`, `height`).
+`style`, `method`, `legend`, `auto`, `swingLabels`, `autoZone`,
+`annotations`, `width`, `height`).

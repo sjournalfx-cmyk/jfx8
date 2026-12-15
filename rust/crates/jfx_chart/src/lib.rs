@@ -1146,6 +1146,13 @@ pub struct ChartSpec {
     /// JSON: `"autoZone"` (alias `"auto_zone"`).
     #[serde(default = "default_true", alias = "auto_zone")]
     pub auto_zone: bool,
+    /// Opt-in reasons legend for explained methods (`price_action` / `smc`):
+    /// numbered circle badges on every analysed object plus the legend panel
+    /// under the plot. **Default `false`** — the plot uses the full image
+    /// height and no numbered markers are drawn; the full reasons stay in
+    /// the JSON `analysis` regardless. JSON: `"legend": true`.
+    #[serde(default)]
+    pub legend: bool,
     /// Optional top-level fractal lookback override.
     #[serde(default, alias = "swing_lookback")]
     pub lookback: Option<usize>,
@@ -1180,6 +1187,7 @@ impl Default for ChartSpec {
             auto: AutoSpec::Off,
             swing_labels: SwingLabels::Key,
             auto_zone: true,
+            legend: false,
             lookback: None,
             annotations: Vec::new(),
             bars: None,
@@ -1273,6 +1281,12 @@ impl ChartSpec {
             )
             .map_err(ChartError::InvalidSpec)?,
         };
+        let legend = match value.get("legend") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                ChartError::InvalidSpec("legend must be a boolean".into())
+            })?,
+        };
         let bars = match value.get("bars") {
             Some(Value::Array(items)) => Some(
                 items
@@ -1306,6 +1320,7 @@ impl ChartSpec {
             auto,
             swing_labels,
             auto_zone,
+            legend,
             lookback,
             annotations,
             bars,
@@ -2211,8 +2226,10 @@ pub fn render_with_detected(spec: &ChartSpec, bars: &[Bar]) -> Result<(Vec<u8>, 
 
 /// Render a chart and also return the explained analysis for the spec's
 /// `method` (computed on exactly the bars drawn). For the full methods
-/// (`price_action` / `smc`) the hark renderer additionally draws numbered
-/// object badges and a legend panel, and injects the analysed trade plan.
+/// (`price_action` / `smc`) the hark renderer draws the analysed object
+/// shapes and injects the analysed trade plan; numbered badges and the
+/// legend panel under the plot are **opt-in** via `"legend": true`
+/// (default off — full reasons stay in the JSON `analysis` either way).
 /// The default `smc_lite` method renders exactly as before.
 pub fn render_with_analysis(
     spec: &ChartSpec,

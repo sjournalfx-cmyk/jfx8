@@ -337,6 +337,72 @@ async fn charts_json_with_method_returns_analysis() {
     assert!(body["analysis"]["trade"].is_null());
 }
 
+#[tokio::test]
+async fn charts_legend_flag_parsed_and_analysis_unchanged() {
+    // `"legend": true` (opt-in panel/badges) and the default (off) return
+    // the same JSON analysis — only the PNG differs. A non-boolean legend
+    // is a 400.
+    let (app, _up, _broker) = make_app(pat_row(&["trades:read"]), MockBrokerConfig::default());
+    let analysis_of = |body: &Value| {
+        (
+            body["analysis"]["method"].clone(),
+            body["analysis"]["objects"].clone(),
+            body["analysis"]["trade"].clone(),
+        )
+    };
+    let mut with_legend = inline_body("json");
+    with_legend["method"] = json!("price_action");
+    with_legend["legend"] = json!(true);
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(with_legend),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "legend:true");
+    let body_on = body_json(resp).await;
+    assert_eq!(body_on["method"], "price_action");
+
+    let mut bad = inline_body("json");
+    bad["legend"] = json!("yes");
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(bad),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"], "invalid_spec", "{body}");
+
+    let mut off = inline_body("json");
+    off["method"] = json!("price_action");
+    let resp = app
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(off),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_off = body_json(resp).await;
+    assert_eq!(
+        analysis_of(&body_off),
+        analysis_of(&body_on),
+        "legend flag must not change the JSON analysis"
+    );
+}
+
 #[test]
 fn mock_config_fixture_sanity() {
     // Guard against fixture drift in the seam test above.

@@ -688,3 +688,47 @@ their objects without covering the price-axis numbers, the legend panel
 under the plot matches the JSON ids, and the hark style (palette,
 chips, date ticks) is unchanged. No orders were placed or sized —
 analysis only.
+
+## Legend off by default
+
+The reasons legend was removed from the default PNG: there is no text
+under the candlestick canvas and no numbered circle markers (①②…) — they
+meant nothing without the legend. The plot uses the full image height
+again (as in `port-EURUSD.png`); the normal labels (swing tags, BOS,
+Supply/Demand, Entry/SL/TP chips, trendline) are unchanged, and the full
+reasons stay in the JSON `analysis` (route `format: "json"` + CLI
+`--explain`) exactly as before — that is where agents read them.
+
+- **Opt-in flag:** `"legend": true` on the spec (also `?legend=true` on
+  GET, mirrored in the CLI via the spec file). Default `false`; invalid
+  values are `400 invalid_spec` / parse errors. With it on, the old
+  rendering is restored bit-for-bit in layout terms: one numbered amber
+  badge per analysed object plus the legend panel under the plot
+  (`id → short_reason`, ≤ 90 chars), and the plot bottom shrinks by the
+  panel height (capped at 240 px) exactly as before. The flag never
+  changes the JSON `analysis` — verified identical with the flag on/off.
+- **Code:** `ChartSpec.legend` (default `false`) in
+  `rust/crates/jfx_chart/src/lib.rs`; `plan_hark` in
+  `render.rs` now reserves the panel + badges only when `spec.legend`
+  is set (the explained object shapes and the injected trade plan still
+  render whenever `method` is `price_action`/`smc`). GET parser in
+  `jfx_api/src/handlers/charts.rs` accepts `legend=true|false`.
+- **Tests:** `legend_off_by_default_plot_uses_full_height_and_no_badges`
+  (plot bottom == `height - 32` old layout, zero `explain_badge` labels,
+  no-overlap guarantees intact, reasons still cite bars);
+  `legend_true_restores_badges_and_panel` (one badge per object, panel
+  height reserved under the plot); the existing
+  `explained_badges_never_overlap_in_layout` now runs with
+  `legend: true`; route test
+  `charts_legend_flag_parsed_and_analysis_unchanged` (POST parse, 400 on
+  non-boolean, `analysis` identical on/off).
+- **Re-rendered fixtures** (same specs/bars as above, default = no
+  legend): `migration/charts/pa-GBPUSD.png` (7 objects, trade null) and
+  `migration/charts/smc-USDJPY.png` (6 objects, buy 1:7.51R), force-added.
+  `explain-GBPUSD.json` / `explain-USDJPY.json` are byte-identical to
+  before. Verified programmatically (no image viewing in this
+  environment): zero legend-panel pixels (`#131a24`) below the date
+  labels, zero amber badge pixels in the plot for USDJPY / only the
+  swing-tag amber for GBPUSD, plot bottom at `height - 32`; with
+  `legend: true` the panel and badges return and the JSON analysis is
+  unchanged.

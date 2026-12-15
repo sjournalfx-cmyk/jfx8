@@ -1290,9 +1290,11 @@ pub(crate) struct HarkPlan {
     pub axis_label_rect: LabelRect,
     pub plot_rect: LabelRect,
     pub labels: Vec<PlannedLabel>,
-    /// Legend panel under the plot (explained methods only).
+    /// Legend panel under the plot (explained methods with `"legend": true`
+    /// only; `None` by default so the plot owns the full image height).
     pub legend_rect: Option<LabelRect>,
-    /// Legend lines (header first, then one per analysed object).
+    /// Legend lines (header first, then one per analysed object); empty
+    /// unless `spec.legend` is on.
     pub legend_lines: Vec<String>,
 }
 
@@ -1448,9 +1450,14 @@ pub(crate) fn plan_hark(
     let margin_right = tick_w + 16.0;
     let x1 = fw as f64 - margin_right;
     let y0 = 58.0;
-    // Explained methods reserve a legend panel under the plot (below the
-    // date labels): header + one line per numbered object.
-    let (legend_lines, legend_h): (Vec<String>, f64) = match analysis {
+    // The reasons legend (numbered badges + panel under the plot) is opt-in
+    // via `"legend": true` (default off): with it on, an explained method
+    // reserves a panel below the date labels (header + one line per numbered
+    // object) and the plot shrinks to fit. Off, `legend_h` is 0 and the plot
+    // uses the full image height, exactly as the legacy (non-explained)
+    // layout does.
+    let show_legend = spec.legend && analysis.is_some();
+    let (legend_lines, legend_h): (Vec<String>, f64) = match analysis.filter(|_| show_legend) {
         Some(a) => {
             let mut lines = vec![format!(
                 "{} bias {} - {}",
@@ -1470,12 +1477,12 @@ pub(crate) fn plan_hark(
         }
         None => (Vec::new(), 0.0),
     };
-    let y1 = if analysis.is_some() {
+    let y1 = if show_legend {
         fh as f64 - 32.0 - legend_h - 4.0
     } else {
         fh as f64 - 32.0
     };
-    let legend_rect = if analysis.is_some() {
+    let legend_rect = if show_legend {
         Some(LabelRect {
             x: x0,
             y: y1 + 28.0,
@@ -1775,23 +1782,38 @@ pub(crate) fn plan_hark(
         });
     }
 
-    // Explained methods: one numbered badge per analysed object, resolved
-    // against the chips and every label placed so far (never overlapping).
-    if let Some(a) = analysis {
-        for o in &a.objects {
-            let anchor = badge_anchor(o, &index_of_time, &index_for_time, &x_for_index, &y_for_price, x0, x1, y0, y1, nf);
-            let text = o.id.to_string();
-            let tw = Canvas::text_width_final(&text, 1);
-            let rect = resolve_badge(anchor, tw, &obstacles, bounds);
-            obstacles.push(rect);
-            labels.push(PlannedLabel {
-                text,
-                rect,
-                color: HARK_LH,
-                kind: "explain_badge",
-                bold: true,
-                chip: false,
-            });
+    // Explained methods with `"legend": true`: one numbered badge per
+    // analysed object, resolved against the chips and every label placed so
+    // far (never overlapping). Off by default — the numbers would mean
+    // nothing without the legend panel, and the full reasons stay in JSON.
+    if show_legend {
+        if let Some(a) = analysis {
+            for o in &a.objects {
+                let anchor = badge_anchor(
+                    o,
+                    &index_of_time,
+                    &index_for_time,
+                    &x_for_index,
+                    &y_for_price,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    nf,
+                );
+                let text = o.id.to_string();
+                let tw = Canvas::text_width_final(&text, 1);
+                let rect = resolve_badge(anchor, tw, &obstacles, bounds);
+                obstacles.push(rect);
+                labels.push(PlannedLabel {
+                    text,
+                    rect,
+                    color: HARK_LH,
+                    kind: "explain_badge",
+                    bold: true,
+                    chip: false,
+                });
+            }
         }
     }
 
@@ -2147,8 +2169,8 @@ fn draw_hark(
 
     // Explained objects: shapes drawn from the analysis itself (zones,
     // levels, analysed trendline/BOS segments, swing discs, trigger
-    // diamond, dealing-range dotted lines). Numbered badges + the legend
-    // below reference these by id.
+    // diamond, dealing-range dotted lines). With `"legend": true` the
+    // numbered badges + legend below reference these by id.
     if let Some(a) = analysis {
         let last_close = bars.last().map_or(0.0, |b| b.close);
         for o in &a.objects {
