@@ -862,7 +862,7 @@ fn target_style_is_default_and_renders_1540x825() {
 fn target_layout_live_labels_no_overlap_and_trade_labels_uppercase() {
     use jfx_chart::LabelRect;
     for (file, expected_trade) in [
-        ("live-GBPUSD.json", None),
+        ("live-GBPUSD.json", Some(true)),
         ("live-EURUSD.json", Some(true)),
     ] {
         let bars = live_bars(file);

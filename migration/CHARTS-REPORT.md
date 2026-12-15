@@ -776,3 +776,47 @@ right margin. Tests: `target_style_is_default_and_renders_1540x825`,
 `target_trendline_extends_into_right_margin`, updated default assertions
 in the chart/API route tests, plus `cargo test --workspace` and
 `cargo clippy --workspace -- -D warnings` all passing.
+
+### Target style fix (render pass)
+
+Follow-up pass on the target renderer so the OBs, trade plan and trendline
+match the reference instead of the earlier thin/empty output:
+
+- **Order blocks** (`target_order_block_zone` in `render.rs`): the analysed
+  body-to-wick OB is a single candle and can be ~1 pip. The renderer now
+  expands it to at least `0.5×ATR` (satisfying the `0.25×ATR` floor) by
+  unioning consecutive same-colour candles, then the surrounding base
+  cluster (max 6). Analysis output/`pick_order_block` is unchanged; the
+  expansion is render-only.
+- **Trade plan** (`target_elements`): the target style now always emits a
+  plan when there is a bias and an OB. Entry sits at the OB near edge, SL
+  beyond the far edge + `max(0.15×ATR, 2 pips)`, TP at the further of the
+  next unbroken opposite swing and 1:2. Explicit trade annotations remain
+  the fallback when no OB anchors a plan. This fixes GBPUSD, which had no
+  natural opposite swing and previously rendered no trade.
+- **Trendline** (`target_major_trend`): built from the major swings only —
+  the most extreme origin, the first swing ≥`1.25×ATR` away, and the latest
+  swing beyond it (cap 3) — instead of the last tiny wiggles. Its projected
+  end at `(n-1)×1.15` is added to the price range so a steep line stays in
+  the plot with 6% headroom.
+- **Date axis** (`plan_target`): one label per UTC day placed at the
+  day-span midpoint, a partial leading day (<18 bars) is dropped, tiny days
+  (<4 bars) skipped, and labels that would crowd their neighbour (gap
+  <10px) are skipped. Labels now read `07 Dec`…`14 Dec` without crowding.
+- **OB fill**: alpha `0.22` with 1px top/bottom borders at alpha `0.6`, so
+  the box is clearly visible but the candles and in-box label stay legible.
+
+Regenerated fixtures (1540×825, byte-identical to the pass output):
+
+| Pair | Bias | OB box | Entry | Stop | Target |
+|---|---|---|---|---|---|
+| GBPUSD | sell | 1.29124–1.2923 | 1.29124 | 1.29255 | 1.28862 (1:2) |
+| EURUSD | sell | 1.07782–1.07874 | 1.07782 | 1.07894 | 1.07544 |
+
+Verification: `cargo test --workspace` and
+`cargo clippy --workspace -- -D warnings` pass. New unit tests
+`target_order_block_zone_reaches_atr_floor`,
+`target_major_trend_picks_origin_mid_and_latest`,
+`target_atr_matches_average_true_range`; the integration test
+`target_layout_live_labels_no_overlap_and_trade_labels_uppercase` now
+expects GBPUSD `Some(true)` as well.

@@ -2515,6 +2515,188 @@ fn target_time_index(bars: &[Bar], time: i64) -> Option<f64> {
         .map(|i| i as f64)
 }
 
+/// Simple ATR over the last `period` true ranges (`0.0` when there is not
+/// enough data).
+fn target_atr(bars: &[Bar], period: usize) -> f64 {
+    if bars.len() < 2 {
+        return 0.0;
+    }
+    let start = bars.len().saturating_sub(period.max(1)).max(1);
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for i in start..bars.len() {
+        let h = bars[i].high;
+        let l = bars[i].low;
+        let pc = bars[i - 1].close;
+        sum += (h - l).max((h - pc).abs()).max((l - pc).abs());
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum / n as f64
+    }
+}
+
+/// The two/three **major** swings that define the trend, not the last tiny
+/// wiggles: the trend origin (the most extreme high/low), the first swing
+/// after it that is at least `1.25*ATR` away, and the latest swing beyond
+/// that one. Falls back to the detected trend tail when there is no clean
+/// three-point structure.
+fn target_major_trend(
+    bars: &[Bar],
+    detected: &Detected,
+    atr: f64,
+    pip: f64,
+    down: bool,
+) -> Vec<(f64, f64)> {
+    let kind = if down { "high" } else { "low" };
+    let mut seq: Vec<&crate::Swing> =
+        detected.swings.iter().filter(|s| s.kind == kind).collect();
+    seq.sort_by_key(|s| s.time);
+    let fallback = || -> Vec<(f64, f64)> {
+        detected
+            .trend
+            .as_ref()
+            .map(|t| {
+                t.points
+                    .iter()
+                    .filter_map(|p| target_time_index(bars, p.time).map(|i| (i, p.price)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if seq.len() < 2 {
+        return fallback();
+    }
+    let min_gap = (1.25 * atr).max(4.0 * pip);
+    let origin = if down {
+        seq.iter().copied().max_by(|a, b| {
+            a.price
+                .partial_cmp(&b.price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    } else {
+        seq.iter().copied().min_by(|a, b| {
+            a.price
+                .partial_cmp(&b.price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    };
+    let Some(origin) = origin else {
+        return fallback();
+    };
+    let mut mid: Option<&crate::Swing> = None;
+    for s in seq.iter().copied() {
+        if s.time <= origin.time {
+            continue;
+        }
+        let dist = if down {
+            origin.price - s.price
+        } else {
+            s.price - origin.price
+        };
+        if dist >= min_gap {
+            mid = Some(s);
+            break;
+        }
+    }
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut push = |s: &crate::Swing| {
+        if let Some(i) = target_time_index(bars, s.time) {
+            pts.push((i, s.price));
+        }
+    };
+    push(origin);
+    if let Some(m) = mid {
+        if (m.price - origin.price).abs() > f64::EPSILON {
+            push(m);
+        }
+        let mut end: Option<&crate::Swing> = None;
+        for s in seq.iter().copied() {
+            if s.time <= m.time {
+                continue;
+            }
+            let beyond = if down {
+                s.price < m.price - f64::EPSILON
+            } else {
+                s.price > m.price + f64::EPSILON
+            };
+            if beyond {
+                end = Some(s);
+            }
+        }
+        if let Some(e) = end {
+            push(e);
+        }
+    }
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < f64::EPSILON);
+    if pts.len() < 2 {
+        return fallback();
+    }
+    if pts.len() > 3 {
+        pts = pts[pts.len() - 3..].to_vec();
+    }
+    pts
+}
+
+/// Target order-block zone from the last opposite candle at `base_idx`: the
+/// wick-to-body slice (supply `[body_low, high]`, demand `[low, body_high]`).
+/// When the single candle is thinner than a visible minimum (`0.5*ATR`,
+/// which also satisfies the hard `0.25*ATR` floor) it merges consecutive
+/// same-colour candles, then the surrounding base cluster, taking their
+/// full wick ranges. Returns `(lo, hi, earliest_merged_index)`.
+fn target_order_block_zone(
+    bars: &[Bar],
+    base_idx: usize,
+    supply: bool,
+    atr: f64,
+) -> Option<(f64, f64, usize)> {
+    let base = bars.get(base_idx)?;
+    let (mut lo, mut hi) = if supply {
+        (base.open.min(base.close), base.high)
+    } else {
+        (base.low, base.open.max(base.close))
+    };
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let min_h = if atr.is_finite() && atr > 0.0 {
+        (0.5 * atr).max(0.25 * atr)
+    } else {
+        hi - lo
+    };
+    let union = |lo: &mut f64, hi: &mut f64, b: &Bar| {
+        *lo = lo.min(b.low);
+        *hi = hi.max(b.high);
+    };
+    let same = |b: &Bar| {
+        if supply {
+            b.close >= b.open
+        } else {
+            b.close < b.open
+        }
+    };
+    let mut start = base_idx;
+    let mut i = base_idx;
+    while hi - lo < min_h && i > 0 && same(&bars[i - 1]) {
+        i -= 1;
+        union(&mut lo, &mut hi, &bars[i]);
+        start = i;
+    }
+    // Not enough same-colour candles: widen through the base cluster.
+    i = start;
+    let mut merged = 0;
+    while hi - lo < min_h && i > 0 && merged < 6 {
+        i -= 1;
+        union(&mut lo, &mut hi, &bars[i]);
+        start = i;
+        merged += 1;
+    }
+    Some((lo, hi, start))
+}
+
 struct TargetTrend {
     direction: String,
     points: Vec<(f64, f64)>,
@@ -2561,6 +2743,18 @@ fn target_elements(
 ) -> TargetElements {
     let nf = bars.len() as f64;
     let last_close = bars.last().map_or(0.0, |b| b.close);
+    let atr = target_atr(bars, 14);
+    let pip = crate::pip_size(&spec.symbol, last_close.max(1e-9));
+    let bias = analysis.map_or("none", |a| a.bias.as_str());
+    let down = match bias {
+        "sell" => true,
+        "buy" => false,
+        _ => detected
+            .trend
+            .as_ref()
+            .map_or(true, |t| t.direction == "down"),
+    };
+    let have_bias = bias == "sell" || bias == "buy" || detected.trend.is_some();
     let mut elems = TargetElements {
         trend: None,
         swing_tags: Vec::new(),
@@ -2572,22 +2766,14 @@ fn target_elements(
         now_up: false,
     };
 
-    // Trendline: detected trend swings, else the analysed trendline object.
-    let mut trend_pts: Vec<(f64, f64)> = Vec::new();
-    let mut trend_dir: Option<String> = None;
-    if let Some(t) = &detected.trend {
-        if t.points.len() >= 2 {
-            let pts: Vec<(f64, f64)> = t
-                .points
-                .iter()
-                .filter_map(|p| target_time_index(bars, p.time).map(|i| (i, p.price)))
-                .collect();
-            if pts.len() >= 2 {
-                trend_pts = pts;
-                trend_dir = Some(t.direction.clone());
-            }
-        }
-    }
+    // Trendline: the major swings (origin -> mid -> latest), else the
+    // analysed trendline object.
+    let mut trend_pts: Vec<(f64, f64)> = target_major_trend(bars, detected, atr, pip, down);
+    let mut trend_dir: Option<String> = if trend_pts.len() >= 2 {
+        Some(if down { "down" } else { "up" }.to_string())
+    } else {
+        None
+    };
     if trend_pts.len() < 2 {
         if let Some(a) = analysis {
             if let Some(o) = a.objects.iter().rev().find(|o| o.kind == "trendline") {
@@ -2629,8 +2815,10 @@ fn target_elements(
         });
     }
 
-    // Order block / supply-demand zone.
+    // Order block / supply-demand zone: locate the base candle, then expand
+    // the wick-to-body slice to a visible, ATR-backed box.
     let tf = spec.timeframe.trim().to_ascii_uppercase();
+    let mut ob_base: Option<(usize, bool)> = None;
     if let Some(a) = analysis {
         if let Some(o) = a
             .objects
@@ -2638,58 +2826,37 @@ fn target_elements(
             .rev()
             .find(|o| matches!(o.kind.as_str(), "order_block" | "supply_zone" | "demand_zone"))
         {
-            let lo = o
-                .prices
-                .first()
-                .zip(o.prices.get(1))
-                .map(|(a, b)| a.min(*b));
-            let hi = o
-                .prices
-                .first()
-                .zip(o.prices.get(1))
-                .map(|(a, b)| a.max(*b));
-            if let (Some(lo), Some(hi)) = (lo, hi) {
-                let supply = if o.kind == "supply_zone" {
-                    true
-                } else if o.kind == "demand_zone" {
-                    false
-                } else {
-                    match a.bias.as_str() {
-                        "sell" => true,
-                        "buy" => false,
-                        _ => (lo + hi) / 2.0 >= last_close,
-                    }
-                };
-                let start_idx = o
-                    .bar_times
-                    .first()
-                    .and_then(|t| target_time_index(bars, *t))
-                    .unwrap_or((nf - 1.0).max(0.0));
-                elems.zone = Some(TargetZone {
-                    from_price: lo,
-                    to_price: hi,
-                    start_idx,
-                    supply,
-                    label: format!(
-                        "{tf} {} / OB {}-{}",
-                        if supply { "supply" } else { "demand" },
-                        target_trim_price(&spec.symbol, lo),
-                        target_trim_price(&spec.symbol, hi)
-                    ),
-                });
+            if let Some(base_time) = o.bar_times.first().copied() {
+                if let Some(base_idx) = bars.iter().position(|b| b.time == base_time) {
+                    let supply = if o.kind == "supply_zone" {
+                        true
+                    } else if o.kind == "demand_zone" {
+                        false
+                    } else {
+                        match a.bias.as_str() {
+                            "sell" => true,
+                            "buy" => false,
+                            _ => down,
+                        }
+                    };
+                    ob_base = Some((base_idx, supply));
+                }
             }
         }
     }
-    if elems.zone.is_none() {
+    if ob_base.is_none() {
         if let Some(z) = detected.auto_zone.as_ref().or(detected.zone.as_ref()) {
-            let supply = z.kind == "supply";
-            let lo = z.from_price.min(z.to_price);
-            let hi = z.from_price.max(z.to_price);
-            let start_idx = target_time_index(bars, z.time).unwrap_or((nf - 1.0).max(0.0));
+            if let Some(base_idx) = bars.iter().position(|b| b.time == z.time) {
+                ob_base = Some((base_idx, z.kind == "supply"));
+            }
+        }
+    }
+    if let Some((base_idx, supply)) = ob_base {
+        if let Some((lo, hi, start)) = target_order_block_zone(bars, base_idx, supply, atr) {
             elems.zone = Some(TargetZone {
                 from_price: lo,
                 to_price: hi,
-                start_idx,
+                start_idx: start as f64,
                 supply,
                 label: format!(
                     "{tf} {} / OB {}-{}",
@@ -2758,24 +2925,43 @@ fn target_elements(
         }
     }
 
-    // Trade plan: analysed trade first, else explicit trade annotations.
-    if let Some(a) = analysis {
-        if let Some(t) = &a.trade {
-            let ob_time = a
-                .objects
-                .iter()
-                .rev()
-                .find(|o| o.kind == "order_block")
-                .and_then(|o| o.bar_times.first().copied());
-            let start_idx = ob_time
-                .and_then(|t| target_time_index(bars, t))
-                .unwrap_or_else(|| (nf - 18.0).max(0.0));
+    // Trade plan: the target style always draws one when a bias and an OB
+    // exist. Entry at the OB near edge, SL beyond the far edge + buffer, TP
+    // at the next opposite swing/liquidity or the 1:2 minimum, whichever is
+    // further. Explicit trade annotations remain the fallback when no OB
+    // anchors a plan.
+    if have_bias {
+        if let Some(z) = &elems.zone {
+            let (entry, far) = if z.supply {
+                (z.from_price.min(z.to_price), z.from_price.max(z.to_price))
+            } else {
+                (z.from_price.max(z.to_price), z.from_price.min(z.to_price))
+            };
+            let buffer = (0.15 * atr).max(2.0 * pip);
+            let stop_loss = if z.supply { far + buffer } else { far - buffer };
+            let risk = (stop_loss - entry).abs();
+            let base_tp = if z.supply {
+                entry - 2.0 * risk
+            } else {
+                entry + 2.0 * risk
+            };
+            let opp = crate::analysis::opposite_unbroken_swing(
+                bars,
+                &detected.swings,
+                !z.supply,
+                entry,
+            )
+            .map(|s| s.price);
+            let take_profit = match opp {
+                Some(p) if (p - entry).abs() >= (base_tp - entry).abs() => p,
+                _ => base_tp,
+            };
             elems.trades.push(TargetTrade {
-                side: t.side.clone(),
-                entry: t.entry,
-                stop_loss: t.stop_loss,
-                take_profit: t.take_profit,
-                start_idx: start_idx.min((nf - 1.0).max(0.0)),
+                side: if z.supply { "sell" } else { "buy" }.to_string(),
+                entry,
+                stop_loss,
+                take_profit,
+                start_idx: z.start_idx.min((nf - 1.0).max(0.0)),
             });
         }
     }
@@ -2840,7 +3026,7 @@ pub(crate) struct TargetPlan {
     pub p_lo: f64,
     pub p_hi: f64,
     pub ticks: Vec<(f64, String)>,
-    pub day_ticks: Vec<(usize, String)>,
+    pub day_ticks: Vec<(usize, f64, String)>,
     pub axis_label_rect: LabelRect,
     pub plot_rect: LabelRect,
     pub labels: Vec<PlannedLabel>,
@@ -2949,6 +3135,20 @@ pub(crate) fn plan_target(
             p_lo = p_lo.min(p);
             p_hi = p_hi.max(p);
         }
+        // Include the projected line end so a steep line still fits inside
+        // the plot with headroom instead of running off the bottom.
+        if tr.points.len() >= 2 {
+            let (i0, p0) = tr.points[0];
+            let (il, pl) = tr.points[tr.points.len() - 1];
+            if (il - i0).abs() > f64::EPSILON {
+                let end_idx = (nf - 1.0) * 1.15;
+                let pe = p0 + (pl - p0) * (end_idx - i0) / (il - i0);
+                if pe.is_finite() {
+                    p_lo = p_lo.min(pe);
+                    p_hi = p_hi.max(pe);
+                }
+            }
+        }
     }
     if !p_lo.is_finite() || !p_hi.is_finite() {
         return Err(ChartError::Render("no finite prices".into()));
@@ -2957,7 +3157,7 @@ pub(crate) fn plan_target(
         p_lo -= 0.5;
         p_hi += 0.5;
     }
-    let pad = (p_hi - p_lo) * 0.05;
+    let pad = (p_hi - p_lo) * 0.06;
     p_lo -= pad;
     p_hi += pad;
 
@@ -2993,8 +3193,9 @@ pub(crate) fn plan_target(
     let bar_x1 = x0 + (x1 - x0) * 0.77;
 
     // Day ticks at UTC day boundaries (weekends compressed because x is by
-    // bar index); skip days with too few bars (e.g. the 2 Sunday bars) when
-    // the next day label would collide.
+    // bar index); label each day at its bar-span midpoint so the labels are
+    // evenly distributed, drop a partial leading day, and skip tiny days /
+    // labels that would crowd their neighbour.
     let mut groups: Vec<(String, String, usize, usize)> = Vec::new();
     for (i, b) in bars.iter().enumerate() {
         let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(b.time, 0)
@@ -3008,26 +3209,32 @@ pub(crate) fn plan_target(
         }
         groups.push((key, dt.format("%d %b").to_string(), i, 1));
     }
-    let mut day_ticks: Vec<(usize, String)> = Vec::new();
-    let mut prev_day_x: Option<(f64, f64)> = None;
-    for (key, label, idx, count) in groups {
+    let start_group = if groups.first().is_some_and(|g| g.2 == 0 && g.3 < 18) {
+        1
+    } else {
+        0
+    };
+    let mut day_ticks: Vec<(usize, f64, String)> = Vec::new();
+    let mut prev_day: Option<(f64, f64)> = None;
+    for (key, label, idx, count) in groups.iter().skip(start_group) {
         let _ = key;
-        if idx != 0 && count < 4 {
+        if *idx != 0 && *count < 4 {
             continue;
         }
+        let mid = *idx as f64 + (*count as f64 - 1.0) / 2.0;
         let x = if n <= 1 {
             (bar_x0 + bar_x1) / 2.0
         } else {
-            bar_x0 + idx as f64 / (nf - 1.0) * (bar_x1 - bar_x0)
+            bar_x0 + mid / (nf - 1.0) * (bar_x1 - bar_x0)
         };
-        let w = target_text_width(&label, 14.0, false);
-        if let Some((px, pw)) = prev_day_x {
-            if (x - px).abs() < (w + pw) / 2.0 + 4.0 {
+        let w = target_text_width(label, 14.0, false);
+        if let Some((px, pw)) = prev_day {
+            if (x - px).abs() < (w + pw) / 2.0 + 10.0 {
                 continue;
             }
         }
-        prev_day_x = Some((x, w));
-        day_ticks.push((idx, label));
+        prev_day = Some((x, w));
+        day_ticks.push((*idx, mid, label.clone()));
     }
 
     let bounds = LabelRect {
@@ -3336,7 +3543,7 @@ fn draw_target(
             canvas.fill(x0 + 1.0, ty.floor(), x1, ty.floor() + 1.0, TARGET_GRID);
         }
     }
-    for (idx, _) in &plan.day_ticks {
+    for (idx, _, _) in &plan.day_ticks {
         let tx = x_for_index(*idx as f64);
         if tx > x0 && tx < x1 {
             canvas.fill(tx.floor(), y0 + 1.0, tx.floor() + 1.0, y1, TARGET_GRID);
@@ -3363,15 +3570,18 @@ fn draw_target(
         canvas.fill(cx - body_half, top, cx + body_half, bot, color);
     }
 
-    // Order block / supply-demand zone (translucent overlay).
+    // Order block / supply-demand zone (translucent box with borders).
     if let Some(z) = &elems.zone {
         let zx0 = x_for_index(z.start_idx - 0.5).max(x0);
         let zx1 = plan.line_end.min(x1);
         let zy_top = y_for_price(z.from_price.max(z.to_price));
         let zy_bot = y_for_price(z.from_price.min(z.to_price));
-        if zx1 > zx0 && zy_bot > zy_top {
+        if zx1 > zx0 && zy_bot >= zy_top {
             let c = if z.supply { DOWN } else { TARGET_GREEN };
-            canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, 0.18);
+            canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, 0.22);
+            // Thin border so a small OB still reads as a box.
+            canvas.fill_alpha(zx0, zy_top, zx1, zy_top + 1.0, c, 0.6);
+            canvas.fill_alpha(zx0, (zy_bot - 1.0).max(zy_top), zx1, zy_bot, c, 0.6);
         }
     }
 
@@ -3551,9 +3761,10 @@ fn draw_target(
         }
     }
 
-    // Date axis at the bottom ("08 Dec", "09 Dec", ...).
-    for (idx, label) in &plan.day_ticks {
-        let tx = x_for_index(*idx as f64);
+    // Date axis at the bottom ("08 Dec", "09 Dec", ...), one per day at the
+    // day's bar-span midpoint.
+    for (_, mid, label) in &plan.day_ticks {
+        let tx = x_for_index(*mid);
         canvas.ttf_text(
             tx,
             y1 + 8.0,
@@ -3588,5 +3799,97 @@ fn format_utc_time(epoch_secs: i64, span_secs: i64) -> String {
         dt.format("%m-%d %H:%M").to_string()
     } else {
         dt.format("%d %H:%M").to_string()
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use crate::Swing;
+
+    fn bar(time: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
+        Bar {
+            time,
+            open,
+            high,
+            low,
+            close,
+        }
+    }
+
+    #[test]
+    fn target_order_block_zone_reaches_atr_floor() {
+        // Ten normal-range up candles, then a razor-thin up base. The single
+        // candle is far below the visible minimum, so the helper must merge
+        // neighbouring candles until the box clears 0.25*ATR.
+        let mut bars = Vec::new();
+        for i in 0..10i64 {
+            let base = 1.3000 + i as f64 * 0.0002;
+            bars.push(bar(
+                i * 3600,
+                base,
+                base + 0.0008,
+                base - 0.0008,
+                base + 0.0002,
+            ));
+        }
+        bars.push(bar(10 * 3600, 1.3020, 1.30202, 1.30198, 1.30201));
+        let atr = target_atr(&bars, 14);
+        assert!(atr > 0.0, "atr must be positive: {atr}");
+        let (lo, hi, start) =
+            target_order_block_zone(&bars, 10, true, atr).expect("zone");
+        assert!(
+            hi - lo >= 0.25 * atr,
+            "zone height {} below 0.25*ATR {}",
+            hi - lo,
+            0.25 * atr
+        );
+        assert!(start < 10, "thin base should merge earlier candles");
+    }
+
+    #[test]
+    fn target_major_trend_picks_origin_mid_and_latest() {
+        let bars: Vec<Bar> = (0..10i64)
+            .map(|i| bar(i * 3600, 1.2900, 1.2910, 1.2890, 1.2900))
+            .collect();
+        let swings = vec![
+            Swing {
+                time: bars[2].time,
+                price: 1.3000,
+                kind: "high".into(),
+                label: "HH".into(),
+            },
+            Swing {
+                time: bars[5].time,
+                price: 1.2980,
+                kind: "high".into(),
+                label: "LH".into(),
+            },
+            Swing {
+                time: bars[8].time,
+                price: 1.2960,
+                kind: "high".into(),
+                label: "LH".into(),
+            },
+        ];
+        let detected = Detected {
+            swings,
+            ..Detected::default()
+        };
+        let pts = target_major_trend(&bars, &detected, 0.001, 0.0001, true);
+        assert_eq!(
+            pts,
+            vec![(2.0, 1.3000), (5.0, 1.2980), (8.0, 1.2960)],
+            "unexpected major trend: {pts:?}"
+        );
+    }
+
+    #[test]
+    fn target_atr_matches_average_true_range() {
+        let bars: Vec<Bar> = (0..5i64)
+            .map(|i| bar(i * 3600, 1.0, 1.002, 0.998, 1.0))
+            .collect();
+        let atr = target_atr(&bars, 4);
+        assert!((atr - 0.004).abs() < 1e-9, "atr {atr} != 0.004");
     }
 }

@@ -1816,7 +1816,7 @@ fn find_liquidity(
 
 /// Nearest swing extreme in the profit direction that no later close has
 /// broken (the opposite liquidity target).
-fn opposite_unbroken_swing(
+pub(crate) fn opposite_unbroken_swing(
     bars: &[Bar],
     swings: &[Swing],
     bullish: bool,

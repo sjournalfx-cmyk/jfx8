@@ -61,19 +61,26 @@ Target differences:
   frame, white centered title, left price axis with **3 decimals for
   5-digit FX pairs**, UTC day labels (`08 Dec`, …) under the plot.
 - SMC overlays from `analysis`: amber dashed trendline through the
-  swing highs/lows extended into the right margin, bold amber `LH`/`HL`
-  swing tags, dotted white BOS/CHoCH level with
+  **major** swing highs/lows (the most extreme origin, the first swing at
+  least `1.25×ATR` away, then the latest beyond it) extended into the right
+  margin, bold amber `LH`/`HL` swing tags, dotted white BOS/CHoCH level with
   `BOS: broke <day> <low|high> <price>`, translucent supply/demand order
   block with `H1 supply / OB <low>-<high>` label, and bold uppercase
   right-aligned trade labels in the right margin (`STOP LOSS <price>`,
-  `SELL LIMIT`/`BUY LIMIT <price>`, `TAKE PROFIT <price>`). Grid,
-  labels and levels never overlap the price-axis numbers; labels avoid
-  each other. Legend line at top-right (`Bearish trendline (lower highs)` /
-  `Bullish trendline (higher lows)`) and a centered
-  `now <close> (new low|high <extreme>)` note near the last candle.
-- Explicit annotations (`hline`, `zone`, `trendline`, `trade`, …) still
-  work; target prioritises the analysed trade plan when present and
-  falls back to a `trade` annotation otherwise.
+  `SELL LIMIT`/`BUY LIMIT <price>`, `TAKE PROFIT <price>`). The single
+  analysed body-to-wick OB can be thinner than a pip, so the renderer
+  expands it to at least `0.5×ATR` by merging neighbouring candles (the
+  analysis JSON is unchanged). Grid, labels and levels never overlap the
+  price-axis numbers; labels avoid each other. Legend line at top-right
+  (`Bearish trendline (lower highs)` / `Bullish trendline (higher lows)`)
+  and a centered `now <close> (new low|high <extreme>)` note near the last
+  candle.
+- A trade plan is **always** drawn when there is a bias and an order block,
+  even if the analyser returned no trade: entry at the OB near edge, stop
+  beyond the far edge plus `max(0.15×ATR, 2 pips)`, target at the farther of
+  the next unbroken opposite swing and 1:2. Explicit annotations (`hline`,
+  `zone`, `trendline`, `trade`, …) still work; target uses a `trade`
+  annotation only as a fallback when no bias+OB plan exists.
 
 Hark differences:
 
