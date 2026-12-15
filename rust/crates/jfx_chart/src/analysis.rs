@@ -251,6 +251,22 @@ fn monotonic_tail(seq: &[&Swing], older_higher: bool, max: usize) -> Vec<Swing> 
     tail
 }
 
+fn lows_phrase(seq: &[Swing]) -> &'static str {
+    if seq.len() >= 2 && seq.windows(2).all(|w| w[1].price < w[0].price) {
+        "lower lows"
+    } else {
+        "lows"
+    }
+}
+
+fn highs_phrase(seq: &[Swing]) -> &'static str {
+    if seq.len() >= 2 && seq.windows(2).all(|w| w[1].price > w[0].price) {
+        "higher highs"
+    } else {
+        "highs"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FVG (fair value gaps)
 // ---------------------------------------------------------------------------
@@ -799,8 +815,9 @@ fn analyse_price_action(symbol: &str, bars: &[Bar], lookback: usize) -> Analysis
             (
                 "sell",
                 format!(
-                    "Sell bias: lower-highs tail {} with higher lows {}, then the last HL {} was broken by the close {}",
+                    "Sell bias: lower-highs tail {} with {} {}, then the last HL {} was broken by the close {}",
                     swing_list(&dec_highs[dec_highs.len().saturating_sub(3)..]),
+                    lows_phrase(&inc_lows),
                     swing_list(&inc_lows),
                     cite(symbol, hl.price, hl.time),
                     cite(symbol, bb.close, bb.time)
@@ -814,8 +831,9 @@ fn analyse_price_action(symbol: &str, bars: &[Bar], lookback: usize) -> Analysis
             (
                 "buy",
                 format!(
-                    "Buy bias: higher-lows tail {} with lower highs {}, then the last LH {} was broken by the close {}",
+                    "Buy bias: higher-lows tail {} with {} {}, then the last LH {} was broken by the close {}",
                     swing_list(&inc_lows[inc_lows.len().saturating_sub(3)..]),
+                    highs_phrase(&dec_highs),
                     swing_list(&dec_highs),
                     cite(symbol, lh.price, lh.time),
                     cite(symbol, bb.close, bb.time)
@@ -2049,6 +2067,25 @@ pub fn analyse_spec(spec: &ChartSpec, bars: &[Bar]) -> (Analysis, Detected) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bias_sequence_phrases_follow_direction() {
+        let swing = |price: f64, time: i64| Swing {
+            kind: "low".to_string(),
+            label: "HL".to_string(),
+            price,
+            time,
+        };
+        let rising = vec![swing(1.0, 1), swing(1.1, 2), swing(1.2, 3)];
+        let falling = vec![swing(1.2, 1), swing(1.1, 2), swing(1.0, 3)];
+        let mixed = vec![swing(1.0, 1), swing(1.2, 2), swing(1.1, 3)];
+        assert_eq!(lows_phrase(&rising), "lows");
+        assert_eq!(lows_phrase(&falling), "lower lows");
+        assert_eq!(lows_phrase(&mixed), "lows");
+        assert_eq!(highs_phrase(&rising), "higher highs");
+        assert_eq!(highs_phrase(&falling), "highs");
+        assert_eq!(highs_phrase(&mixed), "highs");
+    }
     use crate::{detect_hark, Bar};
 
     fn bar(i: i64, o: f64, h: f64, l: f64, c: f64) -> Bar {

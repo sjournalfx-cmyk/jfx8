@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::ctrader::js_number;
 use crate::ctrader_broker::{CtraderBroker, SessionOpen, SharedSession};
 use crate::harvest::{decode_trendbars, Bar};
-use crate::upstream::Upstream;
+use crate::upstream::{HarvestJob, HarvestOutcome, Upstream};
 
 pub use crate::harvest::{cap_to_newest, merge_bars, normalize_symbol, CTRADER_PRICE_SCALE};
 
@@ -251,6 +251,200 @@ pub async fn fetch_trendbars(
     Ok(decode_trendbars(&bars, target.digits as i32))
 }
 
+const DEFAULT_HARVEST_TIMEFRAMES: &[&str] = &["M1", "M5", "M15", "M30", "H1", "H4", "D1"];
+const DEFAULT_HARVEST_BATCH_SIZE: i64 = 15;
+const MAX_HARVEST_BATCH_SIZE: i64 = 50;
+const MAX_HARVEST_SERIES_BARS: usize = 2000;
+const HARVEST_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+const HARVEST_OVERLAP_MINUTES: i64 = 14;
+
+fn harvest_timeframes(config: &Config) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in config.harvest_timeframes.split(',') {
+        let tf = raw.trim().to_uppercase();
+        if tf.is_empty() || out.iter().any(|existing| existing == &tf) {
+            continue;
+        }
+        out.push(tf);
+    }
+    if out.is_empty() {
+        out = DEFAULT_HARVEST_TIMEFRAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    out
+}
+
+fn harvest_batch_size(config: &Config) -> i64 {
+    config
+        .harvest_batch_size
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_HARVEST_BATCH_SIZE)
+        .clamp(1, MAX_HARVEST_BATCH_SIZE)
+}
+
+async fn harvest_one_job<U: Upstream + ?Sized>(
+    upstream: &U,
+    session: &dyn crate::ctrader_broker::BrokerSession,
+    info: &ServiceSession,
+    job: &HarvestJob,
+) -> Result<(), String> {
+    let target = HarvestTarget {
+        symbol_name: job.symbol.clone(),
+        symbol_id: job.symbol_id,
+        digits: job.digits,
+    };
+    let incoming = fetch_trendbars(
+        session,
+        info,
+        &target,
+        &job.timeframe,
+        None,
+        None,
+        Some((MAX_HARVEST_SERIES_BARS + 100) as i64),
+    )
+    .await?;
+    if incoming.is_empty() {
+        return Err("no bars returned".to_string());
+    }
+    let existing_row = upstream
+        .fetch_candle_series(&job.symbol, &job.timeframe)
+        .await?;
+    let existing: Vec<Bar> = existing_row
+        .as_ref()
+        .and_then(|row| row.get("bars"))
+        .and_then(Value::as_array)
+        .map(|bars| bars.iter().filter_map(Bar::from_json).collect())
+        .unwrap_or_default();
+    let merged = cap_to_newest(merge_bars(&existing, &incoming), MAX_HARVEST_SERIES_BARS);
+    let last_bar_time = merged.last().map_or(0, |bar| bar.time);
+    let bars_json = serde_json::to_value(&merged).map_err(|e| e.to_string())?;
+    let row = serde_json::json!({
+        "symbol": job.symbol,
+        "timeframe": job.timeframe,
+        "bars": bars_json,
+        "bar_count": merged.len(),
+        "last_bar_time": last_bar_time,
+        "digits": job.digits,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+    });
+    upstream.harvest_upsert_candle_series(&row).await
+}
+
+async fn run_harvest_session<U: Upstream + ?Sized>(
+    upstream: &U,
+    session: &dyn crate::ctrader_broker::BrokerSession,
+    info: &ServiceSession,
+    config: &Config,
+) -> Result<HarvestOutcome, String> {
+    let timeframes = harvest_timeframes(config);
+    let batch_size = harvest_batch_size(config);
+    let mut jobs = upstream.harvest_claim_jobs(batch_size).await?;
+    if jobs.is_empty() {
+        let symbols = list_symbols(session, info).await?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut rows: Vec<Value> = Vec::new();
+        for target in &symbols {
+            for timeframe in &timeframes {
+                rows.push(serde_json::json!({
+                    "symbol": target.symbol_name,
+                    "symbol_id": target.symbol_id,
+                    "digits": target.digits,
+                    "timeframe": timeframe,
+                    "status": "pending",
+                    "attempts": 0,
+                    "updated_at": now,
+                }));
+            }
+        }
+        upstream.harvest_seed_queue(&rows).await?;
+        jobs = upstream.harvest_claim_jobs(batch_size).await?;
+        if jobs.is_empty() {
+            let remaining = upstream.harvest_remaining().await.unwrap_or(0);
+            return Ok(HarvestOutcome {
+                processed: 0,
+                remaining,
+                errors: Vec::new(),
+                time_capped: false,
+                note: Some(if symbols.is_empty() {
+                    "harvest queue empty: no broker symbols".to_string()
+                } else {
+                    "harvest queue empty after seeding".to_string()
+                }),
+            });
+        }
+    }
+
+    let mut outcome = HarvestOutcome::default();
+    let started = std::time::Instant::now();
+    let mut idx = 0usize;
+    while idx < jobs.len() {
+        if started.elapsed() >= HARVEST_TIME_BUDGET {
+            outcome.time_capped = true;
+            for leftover in &jobs[idx..] {
+                let _ = upstream.harvest_mark_job(&leftover.id, "pending").await;
+            }
+            break;
+        }
+        let job = &jobs[idx];
+        idx += 1;
+        match harvest_one_job(upstream, session, info, job).await {
+            Ok(()) => match upstream.harvest_mark_job(&job.id, "done").await {
+                Ok(()) => outcome.processed += 1,
+                Err(message) => {
+                    outcome
+                        .errors
+                        .push(format!("{}/{}: {message}", job.symbol, job.timeframe));
+                    break;
+                }
+            },
+            Err(message) => {
+                outcome
+                    .errors
+                    .push(format!("{}/{}: {message}", job.symbol, job.timeframe));
+                let _ = upstream.harvest_mark_job(&job.id, "error").await;
+                break;
+            }
+        }
+    }
+    outcome.remaining = upstream.harvest_remaining().await.unwrap_or(0);
+    Ok(outcome)
+}
+
+/// Execute one bounded harvest tick: overlap guard → service session →
+/// claim/seed → fetch/merge/store → summary. The service session token is
+/// minted only after the overlap guard passes; rotated refresh tokens are
+/// persisted by [`create_service_session`].
+pub async fn run_harvest_tick<U: Upstream + ?Sized, B: CtraderBroker + ?Sized>(
+    upstream: &U,
+    broker: &B,
+    config: &Config,
+) -> Result<HarvestOutcome, String> {
+    if upstream
+        .harvest_recent_claims(HARVEST_OVERLAP_MINUTES)
+        .await?
+    {
+        return Ok(HarvestOutcome {
+            processed: 0,
+            remaining: upstream.harvest_remaining().await.unwrap_or(0),
+            errors: Vec::new(),
+            time_capped: false,
+            note: Some(
+                "overlap guard: another harvest tick claimed jobs in the last 14 minutes"
+                    .to_string(),
+            ),
+        });
+    }
+    let (info, session) = create_service_session(upstream, broker, config).await?;
+    let result = run_harvest_session(upstream, session.as_ref(), &info, config).await;
+    session.close();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +477,94 @@ mod tests {
             .await
             .expect("config read");
         assert_eq!(saved.as_deref(), Some("refreshed-refresh"));
+    }
+
+    fn harvest_config() -> Config {
+        Config {
+            ctrader_client_id: "cid".to_string(),
+            ctrader_client_secret: "secret".to_string(),
+            ctrader_service_account_id: "4242".to_string(),
+            ctrader_service_refresh_token: "env-refresh".to_string(),
+            harvest_batch_size: "5".to_string(),
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn harvest_tick_fetches_merges_and_stores_series() {
+        let mock = MockConfig {
+            candle_series: None,
+            harvest_jobs: vec![HarvestJob {
+                id: serde_json::json!(1),
+                symbol: "EURUSD".to_string(),
+                symbol_id: 1,
+                digits: 5,
+                timeframe: "H1".to_string(),
+                attempts: 0,
+            }],
+            harvest_remaining: 4,
+            ..MockConfig::default()
+        };
+        let upstream = MockUpstream::with_config(mock);
+        let broker_cfg = MockBrokerConfig {
+            trendbars: serde_json::json!({
+                "trendbar": [{
+                    "low": 108500,
+                    "deltaOpen": 0,
+                    "deltaHigh": 25,
+                    "deltaClose": 20,
+                    "utcTimestampInMinutes": 28400000
+                }]
+            }),
+            ..MockBrokerConfig::default()
+        };
+        let broker = MockCtraderBroker::with_config(broker_cfg);
+        let outcome = run_harvest_tick(&upstream, &broker, &harvest_config())
+            .await
+            .expect("harvest tick");
+        assert_eq!(outcome.processed, 1);
+        assert_eq!(outcome.remaining, 4);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(!outcome.time_capped);
+        let saved = upstream
+            .service_config_get(SERVICE_REFRESH_KEY)
+            .await
+            .expect("service config");
+        assert_eq!(saved.as_deref(), Some("refreshed-refresh"));
+        let upserts = upstream.harvest_series_upserted.lock().unwrap();
+        assert_eq!(upserts.len(), 1);
+        let row = &upserts[0];
+        assert_eq!(row["symbol"], "EURUSD");
+        assert_eq!(row["timeframe"], "H1");
+        assert_eq!(row["bar_count"], 1);
+        assert_eq!(row["digits"], 5);
+        let close = row["bars"][0]["close"].as_f64().unwrap_or_default();
+        assert!((close - 1.0852).abs() < 1e-9, "{row}");
+        let statuses = upstream.harvest_status_updates.lock().unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].1, "done");
+    }
+
+    #[tokio::test]
+    async fn harvest_tick_overlap_guard_skips_mint() {
+        let mock = MockConfig {
+            harvest_recent_claims: true,
+            harvest_remaining: 7,
+            ..MockConfig::default()
+        };
+        let upstream = MockUpstream::with_config(mock);
+        let broker = MockCtraderBroker::with_config(MockBrokerConfig::default());
+        let outcome = run_harvest_tick(&upstream, &broker, &harvest_config())
+            .await
+            .expect("overlap guard");
+        assert_eq!(outcome.processed, 0);
+        assert_eq!(outcome.remaining, 7);
+        assert!(outcome
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("overlap guard"));
+        assert_eq!(*broker.opens.lock().unwrap(), 0, "no broker session/mint");
     }
 
     #[test]

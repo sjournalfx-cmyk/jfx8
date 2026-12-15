@@ -171,9 +171,50 @@ pub fn harvest_authorized(config: &crate::Config, headers: &HeaderMap) -> bool {
     false
 }
 
-/// Cron-driven bounded harvest tick. The broker session itself
-/// (`ctraderHarvester`) is Phase 2b; this handler preserves the trigger
-/// contract (auth, config gate, overlap-guard / empty-queue note shapes).
+/// Validate everything the harvest needs before touching the broker so a
+/// missing deployment config is a clear 503 instead of a mid-tick 500 (and
+/// never burns a single-use refresh token).
+async fn harvest_config_error(state: &AppState) -> Option<String> {
+    let cfg = &state.config;
+    if cfg.ctrader_client_id.trim().is_empty() || cfg.ctrader_client_secret.trim().is_empty() {
+        return Some(
+            "harvest service account not configured: missing CTRADER_CLIENT_ID / CTRADER_CLIENT_SECRET"
+                .to_string(),
+        );
+    }
+    if cfg.ctrader_service_account_id.trim().is_empty()
+        || cfg
+            .ctrader_service_account_id
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0)
+            == 0
+    {
+        return Some(
+            "harvest service account not configured: missing CTRADER_SERVICE_ACCOUNT_ID"
+                .to_string(),
+        );
+    }
+    if cfg.ctrader_service_refresh_token.trim().is_empty() {
+        let stored = state
+            .upstream
+            .service_config_get(crate::ctrader_harvester::SERVICE_REFRESH_KEY)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if stored.trim().is_empty() {
+            return Some(
+                "harvest service account not configured: missing CTRADER_SERVICE_REFRESH_TOKEN (env or ctrader_service_config)"
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Cron-driven bounded harvest tick: overlap guard → service session →
+/// claim/seed → fetch/merge/store → summary.
 pub async fn harvest(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !harvest_authorized(&state.config, &headers) {
         return error_response(401, "Unauthorized");
@@ -181,7 +222,14 @@ pub async fn harvest(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if state.config.supabase_url.is_empty() || state.config.supabase_service_role_key.is_empty() {
         return error_response(503, "Supabase service credentials not configured");
     }
-    match state.upstream.harvest_tick().await {
+    if let Some(message) = harvest_config_error(&state).await {
+        return error_response(503, &message);
+    }
+    match state
+        .upstream
+        .harvest_tick_with(&state.config, &*state.broker)
+        .await
+    {
         Ok(outcome) => {
             let mut body = json!({
                 "ok": outcome.errors.is_empty(),

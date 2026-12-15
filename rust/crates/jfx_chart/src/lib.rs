@@ -397,6 +397,8 @@ pub struct HarkLabelLayout {
     pub axis_label_rect: LabelRect,
     /// Plot rectangle (labels/chips must lie fully inside it).
     pub plot_rect: LabelRect,
+    /// Order-block / supply-demand box for target charts, when drawn.
+    pub zone_rect: Option<LabelRect>,
 }
 
 /// Pick a collision-free position for one label near its anchor.
@@ -423,24 +425,25 @@ pub fn resolve_label_rect(
         r.y = r.y.clamp(bounds.y, max_y);
         r
     };
+    let edge = gap.max(4.0);
     let mut xs: Vec<f64> = vec![
         desired.x,
-        anchor.0 - desired.w - 4.0,
-        anchor.0 + 4.0,
-        desired.x - desired.w - 8.0,
+        anchor.0 - desired.w - edge,
+        anchor.0 + edge,
+        desired.x - desired.w - edge * 2.0,
     ];
     for obs in obstacles {
-        xs.push(obs.x - desired.w - 4.0);
-        xs.push(obs.x1() + 4.0);
+        xs.push(obs.x - desired.w - edge);
+        xs.push(obs.x1() + edge);
         xs.push(obs.x);
         xs.push(obs.x1() - desired.w);
     }
-    let step = desired.h + 4.0;
+    let step = desired.h + edge;
     let mut ys: Vec<f64> = vec![
         desired.y,
         anchor.1 - desired.h / 2.0,
-        anchor.1 - desired.h - 4.0,
-        anchor.1 + 4.0,
+        anchor.1 - desired.h - edge,
+        anchor.1 + edge,
     ];
     for k in 1..=4 {
         ys.push(desired.y - step * k as f64);
@@ -2320,6 +2323,7 @@ pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayo
                 .collect(),
             axis_label_rect: plan.axis_label_rect,
             plot_rect: plan.plot_rect,
+            zone_rect: plan.zone_rect,
         });
     }
     let plan = render::plan_hark(&draw_spec, shown, &detected, for_draw)?;
@@ -2335,6 +2339,7 @@ pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayo
             .collect(),
         axis_label_rect: plan.axis_label_rect,
         plot_rect: plan.plot_rect,
+        zone_rect: None,
     })
 }
 

@@ -577,6 +577,16 @@ fn explained_price_action_on_live_gbpusd() {
     assert_eq!(png_dims(&png), (1320, 950));
     assert_eq!(analysis.method.as_str(), "price_action");
     assert_eq!(analysis.bias, "sell", "bias: {}", analysis.bias_reason);
+    assert!(
+        analysis.bias_reason.contains("with lows "),
+        "sell bias should use neutral lows wording: {}",
+        analysis.bias_reason
+    );
+    assert!(
+        !analysis.bias_reason.contains("with higher lows"),
+        "sell bias must not call the lows higher lows: {}",
+        analysis.bias_reason
+    );
     let kinds: Vec<&str> = analysis.objects.iter().map(|o| o.kind.as_str()).collect();
     for k in ["trendline", "resistance", "support", "trigger"] {
         assert!(kinds.contains(&k), "{k} missing: {kinds:?}");
@@ -607,6 +617,40 @@ fn explained_price_action_on_live_gbpusd() {
     assert!(bad.is_err(), "bad method must be rejected: {bad:?}");
     let bad_legend = ChartSpec::from_json_value(&serde_json::json!({"legend": "yes"}));
     assert!(bad_legend.is_err(), "non-boolean legend must be rejected: {bad_legend:?}");
+}
+
+#[test]
+fn explained_price_action_fixtures_use_directional_bias_wording() {
+    for (file, fixture) in [
+        ("live-GBPUSD.json", "explain-GBPUSD.json"),
+        ("live-EURUSD.json", "explain-EURUSD.json"),
+    ] {
+        let symbol = if file.contains("EUR") { "EURUSD" } else { "GBPUSD" };
+        let bars = live_bars(file);
+        let spec = ChartSpec::from_json_value(&serde_json::json!({
+            "symbol": symbol, "timeframe": "H1", "style": "hark",
+            "method": "price_action", "auto": true, "width": 1320, "height": 950
+        }))
+        .expect("spec parses");
+        let (_png, _detected, analysis) =
+            jfx_chart::render_with_analysis(&spec, &bars).expect("render");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../migration/charts")
+            .join(fixture);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let expected: serde_json::Value = serde_json::from_str(&raw).expect("explain fixture");
+        assert_eq!(analysis.bias, expected["bias"], "{fixture}");
+        assert_eq!(analysis.bias_reason, expected["bias_reason"], "{fixture}");
+        assert!(
+            !analysis.bias_reason.contains("with higher lows"),
+            "{fixture}: sell bias must not call lows higher lows"
+        );
+        assert!(
+            !analysis.bias_reason.contains("with lower highs"),
+            "{fixture}: sell bias must not call highs lower highs"
+        );
+    }
 }
 
 #[test]
@@ -893,13 +937,27 @@ fn target_layout_live_labels_no_overlap_and_trade_labels_uppercase() {
                 l.text
             );
         }
+        let zone_rect = layout.zone_rect.expect("target layout should expose the OB box");
+        for l in &layout.labels {
+            if l.kind != "zone" {
+                assert!(
+                    !l.rect.overlaps(&zone_rect, 6.0),
+                    "{file}: label {:?} crosses OB box {:?}: {:?}",
+                    l.text,
+                    zone_rect,
+                    l.rect
+                );
+            }
+        }
         for i in 0..layout.labels.len() {
             for j in (i + 1)..layout.labels.len() {
                 assert!(
-                    !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 0.0),
-                    "{file}: labels {:?} and {:?} intersect",
+                    !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 6.0),
+                    "{file}: labels {:?} and {:?} closer than 6px: {:?} vs {:?}",
                     layout.labels[i].text,
-                    layout.labels[j].text
+                    layout.labels[j].text,
+                    layout.labels[i].rect,
+                    layout.labels[j].rect
                 );
             }
         }

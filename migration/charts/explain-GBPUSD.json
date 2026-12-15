@@ -1,7 +1,7 @@
 {
   "method": "price_action",
   "bias": "sell",
-  "bias_reason": "Sell bias: lower-highs tail LH 1.29273 (13 Dec 22:00), LH 1.29230 (14 Dec 05:00), LH 1.28912 (14 Dec 14:00) with higher lows LL 1.28972 (11 Dec 04:00), HL 1.29001 (11 Dec 17:00), HL 1.29051 (14 Dec 02:00), then the last HL 1.29051 (14 Dec 02:00) was broken by the close 1.28913 (14 Dec 07:00)",
+  "bias_reason": "Sell bias: lower-highs tail LH 1.29273 (13 Dec 22:00), LH 1.29230 (14 Dec 05:00), LH 1.28912 (14 Dec 14:00) with lows LL 1.28972 (11 Dec 04:00), HL 1.29001 (11 Dec 17:00), HL 1.29051 (14 Dec 02:00), then the last HL 1.29051 (14 Dec 02:00) was broken by the close 1.28913 (14 Dec 07:00)",
   "objects": [
     {
       "id": 1,

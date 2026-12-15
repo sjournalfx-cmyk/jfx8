@@ -820,3 +820,45 @@ Verification: `cargo test --workspace` and
 `target_atr_matches_average_true_range`; the integration test
 `target_layout_live_labels_no_overlap_and_trade_labels_uppercase` now
 expects GBPUSD `Some(true)` as well.
+
+## Pre-merge fixes
+
+1. **EURUSD target label overlap** — collision-aware placement now keeps
+   ≥6 px between all target labels, and treats the rendered OB/supply-demand
+   box as an obstacle. `HarkLabelLayout`/`TargetPlan` expose `zone_rect`;
+   target trade labels, zone labels, swing/BOS/`now` labels and level labels
+   all use the 6 px gap, with the BOS label moving clear of the OB box.
+   `migration/charts/target-EURUSD.png` was re-rendered (1540×825).
+   Tests: `target_layout_live_labels_no_overlap_and_trade_labels_uppercase`
+   now asserts pairwise gap ≥6 px and no non-zone label intersects the OB
+   box; `jfx_chart` integration suite 22 passing.
+
+2. **USDJPY candles ×100** — verified/covered the fixed 1/100000 cTrader
+   trendbar scale in `harvest::decode_trendbars` (round to symbol `digits`
+   only after scaling). Added `decode_trendbars_uses_fixed_100000_scale_for_all_symbols`
+   covering USDJPY digits 3 (`~161.793`) and XAUUSD digits 2 (`3720.05`);
+   existing EURUSD digits 5 coverage remains unchanged. Re-rendered
+   `migration/charts/smc-USDJPY.png` from the corrected live fixture with
+   `--scale 0.01`.
+
+3. **Bias wording** — added `lows_phrase`/`highs_phrase` helpers so sell
+   bias says `with lower lows`/`with lows` and buy bias says
+   `with higher highs`/`with highs` based on actual sequence direction.
+   Updated `explain-GBPUSD.json`, added `explain-EURUSD.json`, and added
+   `bias_sequence_phrases_follow_direction` plus
+   `explained_price_action_fixtures_use_directional_bias_wording` (asserts
+   both explain fixtures match generated output and never use the wrong
+   directional phrase).
+
+4. **Rust harvest tick 500** — wired the production orchestrator through
+   `Upstream::harvest_tick_with`: overlap guard → service session mint with
+   rotated-token persistence → claim/seed queue → fetch/merge/cap/store
+   series → mark job/remaining summary. Handler now prevalidates service
+   config and returns 503 with a clear message before any broker call when
+   config is missing. Added mock tests `harvest_tick_fetches_merges_and_stores_series`,
+   `harvest_tick_overlap_guard_skips_mint`, and route test
+   `harvest_missing_service_config_returns_503_not_500`.
+
+Verification: `cargo test --workspace` passes (workspace suites incl.
+`jfx_api` lib 39 + `routes_a` 10, `jfx_chart` lib 21 + integration 22) and
+`cargo clippy --workspace -- -D warnings` passes clean.

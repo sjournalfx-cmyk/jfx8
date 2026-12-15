@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::apikeys::ApiKeyRow;
 use crate::harvest::Bar;
 use crate::ratelimit::RpcRateLimit;
-use crate::upstream::{ConnectedAccount, HarvestOutcome, UpstreamResponse};
+use crate::upstream::{ConnectedAccount, HarvestJob, HarvestOutcome, UpstreamResponse};
 
 /// Configurable behaviour knobs for [`MockUpstream`].
 #[derive(Debug, Clone)]
@@ -40,6 +40,12 @@ pub struct MockConfig {
     pub harvest_outcome: HarvestOutcome,
     /// Error message for `harvest_tick`.
     pub harvest_error: Option<String>,
+    /// Overlap guard reports a recent claim (no service session minted).
+    pub harvest_recent_claims: bool,
+    /// Claimable harvest jobs consumed by `harvest_claim_jobs`.
+    pub harvest_jobs: Vec<HarvestJob>,
+    /// Pending count returned by `harvest_remaining`.
+    pub harvest_remaining: i64,
     /// Stored `user_ctrader_tokens` row (Phase 2b).
     pub ctrader_token_row: Option<Value>,
     /// Error for `ctrader_token_row`.
@@ -125,6 +131,9 @@ impl Default for MockConfig {
                 note: None,
             },
             harvest_error: None,
+            harvest_recent_claims: false,
+            harvest_jobs: Vec::new(),
+            harvest_remaining: 0,
             ctrader_token_row: Some(json!({
                 "access_token": "tok",
                 "access_token_expires_at": "2999-01-01T00:00:00Z",

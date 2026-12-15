@@ -9,7 +9,7 @@ use crate::apikeys::ApiKeyRow;
 use crate::harvest::Bar;
 use crate::ratelimit::RpcRateLimit;
 use crate::upstream::{
-    ConnectedAccount, CtraderCandlesRequest, HarvestOutcome, SharedUpstream, Upstream,
+    ConnectedAccount, CtraderCandlesRequest, HarvestJob, HarvestOutcome, SharedUpstream, Upstream,
     UpstreamResponse,
 };
 
@@ -37,6 +37,12 @@ pub struct MockUpstream {
     pub agent_marks: Mutex<Vec<Value>>,
     /// Stored idempotency rows.
     pub stored_idempotency: Mutex<Vec<crate::upstream::IdempotencyStoreArgs>>,
+    /// Queue rows seeded by the harvest orchestrator.
+    pub harvest_seeded: Mutex<Vec<Value>>,
+    /// `candle_series` rows upserted by the harvest orchestrator.
+    pub harvest_series_upserted: Mutex<Vec<Value>>,
+    /// Job status updates `(id, status)`.
+    pub harvest_status_updates: Mutex<Vec<(Value, String)>>,
 }
 
 impl MockUpstream {
@@ -60,6 +66,9 @@ impl MockUpstream {
             lock_blocks: Mutex::new(Vec::new()),
             agent_marks: Mutex::new(Vec::new()),
             stored_idempotency: Mutex::new(Vec::new()),
+            harvest_seeded: Mutex::new(Vec::new()),
+            harvest_series_upserted: Mutex::new(Vec::new()),
+            harvest_status_updates: Mutex::new(Vec::new()),
         }
     }
 
@@ -68,6 +77,15 @@ impl MockUpstream {
     pub fn shared(self) -> SharedUpstream {
         std::sync::Arc::new(self)
     }
+}
+
+fn next_job_id(jobs: &[HarvestJob]) -> Value {
+    let max = jobs
+        .iter()
+        .filter_map(|j| j.id.as_i64())
+        .max()
+        .unwrap_or(0);
+    Value::from(max + 1)
 }
 
 impl Default for MockUpstream {
@@ -180,6 +198,78 @@ impl Upstream for MockUpstream {
             return Err(message.clone());
         }
         Ok(cfg.harvest_outcome.clone())
+    }
+
+    async fn harvest_recent_claims(&self, _minutes: i64) -> Result<bool, String> {
+        Ok(self.config.lock().unwrap().harvest_recent_claims)
+    }
+
+    async fn harvest_seed_queue(&self, rows: &[Value]) -> Result<(), String> {
+        self.harvest_seeded.lock().unwrap().extend_from_slice(rows);
+        let mut cfg = self.config.lock().unwrap();
+        for row in rows {
+            let symbol = row
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let timeframe = row
+                .get("timeframe")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let symbol_id = row.get("symbol_id").and_then(Value::as_i64).unwrap_or(0);
+            let digits = row.get("digits").and_then(Value::as_i64).unwrap_or(5);
+            if symbol.is_empty() || timeframe.is_empty() || symbol_id == 0 {
+                continue;
+            }
+            if cfg
+                .harvest_jobs
+                .iter()
+                .any(|j| j.symbol_id == symbol_id && j.timeframe == timeframe)
+            {
+                continue;
+            }
+            let id = next_job_id(&cfg.harvest_jobs);
+            cfg.harvest_jobs.push(HarvestJob {
+                id,
+                symbol,
+                symbol_id,
+                digits,
+                timeframe,
+                attempts: 0,
+            });
+        }
+        Ok(())
+    }
+
+    async fn harvest_claim_jobs(&self, limit: i64) -> Result<Vec<HarvestJob>, String> {
+        let mut cfg = self.config.lock().unwrap();
+        let take = limit.max(0) as usize;
+        if cfg.harvest_jobs.len() <= take {
+            return Ok(std::mem::take(&mut cfg.harvest_jobs));
+        }
+        Ok(cfg.harvest_jobs.drain(..take).collect())
+    }
+
+    async fn harvest_mark_job(&self, id: &Value, status: &str) -> Result<(), String> {
+        self.harvest_status_updates
+            .lock()
+            .unwrap()
+            .push((id.clone(), status.to_string()));
+        Ok(())
+    }
+
+    async fn harvest_remaining(&self) -> Result<i64, String> {
+        Ok(self.config.lock().unwrap().harvest_remaining)
+    }
+
+    async fn harvest_upsert_candle_series(&self, row: &Value) -> Result<(), String> {
+        self.harvest_series_upserted
+            .lock()
+            .unwrap()
+            .push(row.clone());
+        Ok(())
     }
 
     async fn delete_ctrader_token(&self, user_id: &str) {

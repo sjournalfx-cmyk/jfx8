@@ -276,10 +276,42 @@ impl Upstream for ReqwestUpstream {
     }
 
     async fn harvest_tick(&self) -> Result<HarvestOutcome, String> {
-        // The broker session (ctraderHarvester) is Phase 2b. The HTTP
-        // trigger (auth + overlap-guard response shape) is ported; the tick
-        // itself is intentionally not executed by this build.
-        Err("harvest broker session is Phase 2b (not wired in this build)".to_string())
+        Err("harvest tick requires runtime config and broker context".to_string())
+    }
+
+    async fn harvest_tick_with(
+        &self,
+        config: &crate::Config,
+        broker: &dyn crate::ctrader_broker::CtraderBroker,
+    ) -> Result<HarvestOutcome, String> {
+        crate::ctrader_harvester::run_harvest_tick(self, broker, config).await
+    }
+
+    async fn harvest_recent_claims(&self, minutes: i64) -> Result<bool, String> {
+        crate::ctrader_store::harvest_recent_claims(self, minutes).await
+    }
+
+    async fn harvest_seed_queue(&self, rows: &[Value]) -> Result<(), String> {
+        crate::ctrader_store::harvest_seed_queue(self, rows).await
+    }
+
+    async fn harvest_claim_jobs(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::upstream::HarvestJob>, String> {
+        crate::ctrader_store::harvest_claim_jobs(self, limit).await
+    }
+
+    async fn harvest_mark_job(&self, id: &Value, status: &str) -> Result<(), String> {
+        crate::ctrader_store::harvest_mark_job(self, id, status).await
+    }
+
+    async fn harvest_remaining(&self) -> Result<i64, String> {
+        crate::ctrader_store::harvest_remaining(self).await
+    }
+
+    async fn harvest_upsert_candle_series(&self, row: &Value) -> Result<(), String> {
+        crate::ctrader_store::harvest_upsert_candle_series(self, row).await
     }
 
     async fn ctrader_token_row(&self, user_id: &str) -> Result<Option<Value>, String> {

@@ -3029,6 +3029,7 @@ pub(crate) struct TargetPlan {
     pub day_ticks: Vec<(usize, f64, String)>,
     pub axis_label_rect: LabelRect,
     pub plot_rect: LabelRect,
+    pub zone_rect: Option<LabelRect>,
     pub labels: Vec<PlannedLabel>,
 }
 
@@ -3083,7 +3084,7 @@ fn place_in_column(
         for sign in [1.0f64, -1.0] {
             let y = (desired_y + sign * k as f64 * step).clamp(bounds.y, max_y);
             rect.y = y;
-            if obstacles.iter().all(|o| !rect.overlaps(o, 0.0)) {
+            if obstacles.iter().all(|o| !rect.overlaps(o, gap)) {
                 return rect;
             }
             if k == 0 {
@@ -3297,6 +3298,29 @@ pub(crate) fn plan_target(
             y1 - (price - p_lo) / (p_hi - p_lo) * (y1 - y0)
         }
     };
+    let x_for_index = |idx: f64| -> f64 {
+        if n <= 1 {
+            (bar_x0 + bar_x1) / 2.0
+        } else {
+            bar_x0 + idx / (nf - 1.0) * (bar_x1 - bar_x0)
+        }
+    };
+    let zone_rect = elems.zone.as_ref().and_then(|z| {
+        let zx0 = x_for_index(z.start_idx - 0.5).max(x0);
+        let zx1 = line_end.min(x1);
+        let zy_top = y_for_price(z.from_price.max(z.to_price));
+        let zy_bot = y_for_price(z.from_price.min(z.to_price));
+        (zx1 > zx0 && zy_bot >= zy_top).then_some(LabelRect {
+            x: zx0,
+            y: zy_top,
+            w: zx1 - zx0,
+            h: zy_bot - zy_top,
+        })
+    });
+    if let Some(rect) = zone_rect {
+        obstacles.push(rect);
+    }
+    let zone_box_index = zone_rect.map(|_| obstacles.len() - 1);
 
     // Trade labels: right-aligned column, vertically de-overlapped while
     // preserving the exact right edge.
@@ -3322,7 +3346,7 @@ pub(crate) fn plan_target(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for (text, color, desired) in trade_desired {
-        let rect = place_in_column(desired, &obstacles, bounds, 3.0);
+        let rect = place_in_column(desired, &obstacles, bounds, 6.0);
         obstacles.push(rect);
         labels.push(PlannedLabel {
             text,
@@ -3353,7 +3377,13 @@ pub(crate) fn plan_target(
             desired.x + desired.w / 2.0,
             desired.y + desired.h / 2.0,
         );
-        let rect = crate::resolve_label_rect(&desired, anchor, &obstacles, bounds, 2.0);
+        let zone_obstacles: Vec<LabelRect> = obstacles
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != zone_box_index)
+            .map(|(_, r)| *r)
+            .collect();
+        let rect = crate::resolve_label_rect(&desired, anchor, &zone_obstacles, bounds, 6.0);
         obstacles.push(rect);
         labels.push(PlannedLabel {
             text: z.label.clone(),
@@ -3397,7 +3427,7 @@ pub(crate) fn plan_target(
                     h,
                 }
             };
-            let rect = crate::resolve_label_rect(&desired, (sx, sy), &obstacles, bounds, 2.0);
+            let rect = crate::resolve_label_rect(&desired, (sx, sy), &obstacles, bounds, 6.0);
             obstacles.push(rect);
             labels.push(PlannedLabel {
                 text: tag.clone(),
@@ -3428,7 +3458,7 @@ pub(crate) fn plan_target(
                 w: tw,
                 h,
             };
-            let rect = crate::resolve_label_rect(&desired, (sx, ly), &obstacles, bounds, 2.0);
+            let rect = crate::resolve_label_rect(&desired, (sx, ly), &obstacles, bounds, 6.0);
             obstacles.push(rect);
             labels.push(PlannedLabel {
                 text: b.label.clone(),
@@ -3480,7 +3510,7 @@ pub(crate) fn plan_target(
                 h: (y_low - y_high).abs() + 4.0,
             });
             let anchor = (last_x, desired.y + h / 2.0);
-            let rect = crate::resolve_label_rect(&desired, anchor, &obs, bounds, 2.0);
+            let rect = crate::resolve_label_rect(&desired, anchor, &obs, bounds, 6.0);
             obstacles.push(rect);
             labels.push(PlannedLabel {
                 text: now.clone(),
@@ -3510,6 +3540,7 @@ pub(crate) fn plan_target(
         day_ticks,
         axis_label_rect,
         plot_rect,
+        zone_rect,
         labels,
     })
 }

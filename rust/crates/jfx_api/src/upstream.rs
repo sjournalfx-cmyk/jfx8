@@ -11,6 +11,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::apikeys::ApiKeyRow;
+use crate::config::Config;
+use crate::ctrader_broker::CtraderBroker;
 use crate::harvest::Bar;
 use crate::ratelimit::RpcRateLimit;
 
@@ -177,6 +179,47 @@ pub trait Upstream: Send + Sync {
 
     /// One bounded harvest tick: overlap guard → claim → fetch → store.
     async fn harvest_tick(&self) -> Result<HarvestOutcome, String>;
+
+    /// Context-aware harvest tick used by the HTTP handler. Mocks keep the
+    /// configured outcome via the default `harvest_tick`; production runs the
+    /// real service-session orchestrator against the broker and REST store.
+    async fn harvest_tick_with(
+        &self,
+        _config: &Config,
+        _broker: &dyn CtraderBroker,
+    ) -> Result<HarvestOutcome, String> {
+        self.harvest_tick().await
+    }
+
+    /// Whether any queue row was claimed in the last `minutes` (overlap guard).
+    async fn harvest_recent_claims(&self, _minutes: i64) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Seed missing queue rows from the broker symbol list (idempotent).
+    async fn harvest_seed_queue(&self, _rows: &[Value]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Atomically claim up to `limit` harvest jobs.
+    async fn harvest_claim_jobs(&self, _limit: i64) -> Result<Vec<HarvestJob>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Mark a claimed job `done`, `error` or `pending`.
+    async fn harvest_mark_job(&self, _id: &Value, _status: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Count pending harvest jobs after a tick.
+    async fn harvest_remaining(&self) -> Result<i64, String> {
+        Ok(0)
+    }
+
+    /// Upsert one `candle_series` row.
+    async fn harvest_upsert_candle_series(&self, _row: &Value) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Logout cleanup: delete the user's stored cTrader token row.
     async fn delete_ctrader_token(&self, user_id: &str);

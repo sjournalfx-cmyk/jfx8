@@ -171,6 +171,40 @@ mod tests {
     }
 
     #[test]
+    fn decode_trendbars_uses_fixed_100000_scale_for_all_symbols() {
+        let usdjpy = vec![json!({
+            "low": 16179300,
+            "deltaOpen": 0,
+            "deltaHigh": 3,
+            "deltaClose": 500,
+            "utcTimestampInMinutes": 28400000
+        })];
+        let bars = decode_trendbars(&usdjpy, 3);
+        assert_eq!(bars.len(), 1);
+        assert!((bars[0].low - 161.793).abs() < 1e-9, "{}", bars[0].low);
+        assert!(
+            (bars[0].close - 161.798).abs() < 1e-9,
+            "100x candles bug: close {} should be 161.798",
+            bars[0].close
+        );
+        let xauusd = vec![json!({
+            "low": 372000000,
+            "deltaOpen": 0,
+            "deltaHigh": 500,
+            "deltaClose": 5000,
+            "utcTimestampInMinutes": 28400000
+        })];
+        let bars = decode_trendbars(&xauusd, 2);
+        assert_eq!(bars.len(), 1);
+        assert!((bars[0].low - 3720.0).abs() < 1e-9, "{}", bars[0].low);
+        assert!(
+            (bars[0].close - 3720.05).abs() < 1e-9,
+            "100x candles bug: close {} should be 3720.05",
+            bars[0].close
+        );
+    }
+
+    #[test]
     fn merge_incoming_wins_and_caps() {
         let a = vec![
             Bar {

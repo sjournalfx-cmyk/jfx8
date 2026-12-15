@@ -31,6 +31,8 @@ fn test_config() -> Config {
         opencode_zen_api_key: "zen-key".to_string(),
         ctrader_client_id: "client-id".to_string(),
         ctrader_client_secret: "client-secret".to_string(),
+        ctrader_service_account_id: "4242".to_string(),
+        ctrader_service_refresh_token: "env-refresh".to_string(),
         cron_secret: "cron-secret".to_string(),
         harvest_secret: "harvest-secret".to_string(),
         ..Config::default()
@@ -153,6 +155,37 @@ async fn harvest_requires_secret_and_reports_outcome() {
     let body = body_json(ok).await;
     assert_eq!(body["ok"], true);
     assert_eq!(body["processed"], 3);
+}
+
+#[tokio::test]
+async fn harvest_missing_service_config_returns_503_not_500() {
+    let mut config = test_config();
+    config.ctrader_service_account_id = String::new();
+    config.ctrader_service_refresh_token = String::new();
+    let app = jfx_api::app(
+        config,
+        Arc::new(MockUpstream::with_config(MockConfig::default())),
+    );
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/candles/harvest")
+                .header("x-harvest-secret", "harvest-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(resp).await;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("CTRADER_SERVICE_ACCOUNT_ID"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
