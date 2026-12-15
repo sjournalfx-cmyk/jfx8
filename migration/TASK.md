@@ -1,20 +1,18 @@
-# Task: 4 pre-merge fixes (PR #4)
+# Task: wire Rust live candles (PR #4 blocker)
 
-Branch `rust-migration`. Scope: `rust/` crates, `docs/`, `migration/`. Do NOT touch workflows, secrets, vercel.json, Supabase schema, or the TS backend under `api/` (production). Never place, modify or cancel orders; no live trading calls in tests (use mocks).
+Branch `rust-migration`. Scope: `rust/` crates, `docs/`, `migration/`. Do NOT touch workflows, secrets, vercel.json, Supabase schema, or the TS backend under `api/` (production). Never place, modify or cancel orders; no live trading calls in tests (use mocks / `mock_broker.rs`).
 
-## 1. EURUSD label overlap (target style)
-In `target-EURUSD.png` the "BOS: broke 14 Dec low 1.07757" text sits on top of the OB box/label and next to "SELL LIMIT". Make label placement collision-aware for BOS, OB, "now …", LH/HL and level labels: if a label rect intersects another label, the OB box, or a level label, move it (BOS label below its dotted line, or left of the OB box), keeping ≥ 6 px gap. Add a test that renders `live-EURUSD.json` and asserts no label rects intersect each other or the OB box.
+## Problem
+Live test on 2026-12-16: the Rust `ReqwestUpstream` in `rust/crates/jfx_api/src/reqwest_upstream.rs` still stubs `ctrader_candles` and `ctrader_symbols` ("ctrader broker session is Phase 2b (not wired in this build)"). So after merge, `GET /api/ctrader/candles` (`handlers/agent_candles.rs`) and `POST /api/charts/render` without `bars` would fail. Meanwhile the harvest path already has a working broker session (`ctrader_harvester.rs`, `ctrader_broker.rs`, `ctrader_ws.rs`, `ctrader_pt.rs`, `fetch_trendbars`, `decode_trendbars` with fixed 1/100000 scale).
 
-## 2. USDJPY candles ×100 (Rust endpoint)
-`/api/ctrader/candles` (Rust: `jfx_api/src/handlers/candles.rs`, `agent_candles.rs`, `ctrader_pt.rs`, plus chart handler) returns USDJPY prices like 16179.3 instead of ~161.793 (digits 3). cTrader trendbars are in 1/100000 units regardless of symbol digits; divide by 100000 and then round to the symbol's `digits` — do not divide by 10^digits. Check every place that converts relative/low/delta prices. Tests with mocks: USDJPY (digits 3) → ~161.793, EURUSD (digits 5) unchanged, XAUUSD (digits 2) → ~3700.xx. Re-render `smc-USDJPY.png` from fixed data if a live fixture is available, else from a corrected fixture.
+Production TS (`api/_lib/candlesHandler.ts`) returns USDJPY H1 close 16180.5 (×100, it divides by 10^digits). Rust must return ~161.805.
 
-## 3. Bias wording
-`jfx_chart/src/analysis.rs` ~line 802: sell bias says "with higher lows {}" when it means the lows sequence. For sell bias describe lows as "lower lows" when they decline, or "lows" neutrally when mixed; mirror for buy bias ("higher highs"/"highs"). Use the actual sequence direction. Update/add tests on the GBPUSD and EURUSD explain JSON.
-
-## 4. Rust harvest tick always 500
-Find why the harvest tick endpoint (`harvest.rs`, `ctrader_harvester.rs`, route in `lib.rs`) always returns 500 and wire it properly so a valid call returns 200 with a summary, and missing config returns a clear 4xx/503 with a message, not a bare 500. Cover with mock tests (no real network).
+## Do
+1. Implement `ctrader_candles` and `ctrader_symbols` on the real upstream by reusing the existing broker/WS session code (same as harvest uses): resolve the user's connected cTrader account + access token (as `agent_candles.rs` already expects), open the session, symbols list (id, name, digits), get trendbars for the window, decode with `decode_trendbars` (1/100000, round to digits). Bounded timeouts; clear errors (no panics). Keep the response shape of `/api/ctrader/candles` identical to the TS one (`ok, symbol, symbolId, timeframe, digits, unit, accountId, isDemo, warnings, count, bars`).
+2. Make the chart render endpoint's live-load use the same path.
+3. Mock tests via `mock_broker.rs`: USDJPY digits 3 → ~161.805 (raw 16180500), EURUSD digits 5 → 1.07616 (raw 107616), XAUUSD digits 2 → ~3720.05; symbol resolution; empty-bars retry; broker error → JSON error, not 500 panic.
+4. Add `rust/LIVE-TEST.md`: exact curl commands to verify on the Vercel preview with an `X-API-Key` (no key values).
 
 ## Done when
 - `cargo test --workspace` and `cargo clippy --workspace -- -D warnings` pass in `rust/`.
-- Re-render `migration/charts/target-GBPUSD.png` and `target-EURUSD.png` (1540x825), `git add -f`.
-- Append "Pre-merge fixes" to `migration/CHARTS-REPORT.md`: what changed for each of the 4 and test counts.
+- Append "Live candles wired" to `migration/CHARTS-REPORT.md` with what changed and test counts.
