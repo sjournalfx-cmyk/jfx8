@@ -307,7 +307,8 @@ async fn charts_json_with_method_returns_analysis() {
         );
         assert!(o["bar_times"].as_array().is_some_and(|a| !a.is_empty()));
     }
-    // Bad method is a 400 invalid_spec; absent method defaults to smc_lite.
+    // Bad method is a 400 invalid_spec; absent style defaults to target with
+    // the explained SMC method, while explicit hark keeps legacy smc_lite.
     let mut bad = inline_body("json");
     bad["method"] = json!("astrology");
     let resp = app
@@ -322,6 +323,7 @@ async fn charts_json_with_method_returns_analysis() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let resp = app
+        .clone()
         .oneshot(request(
             Method::POST,
             "/api/charts/render",
@@ -332,6 +334,23 @@ async fn charts_json_with_method_returns_analysis() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
+    assert_eq!(body["style"], "target");
+    assert_eq!(body["method"], "smc");
+    assert_eq!(body["analysis"]["method"], "smc");
+    let mut hark_body = inline_body("json");
+    hark_body["style"] = json!("hark");
+    let resp = app
+        .oneshot(request(
+            Method::POST,
+            "/api/charts/render",
+            &[("X-API-Key", PAT)],
+            Some(hark_body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["style"], "hark");
     assert_eq!(body["method"], "smc_lite");
     assert_eq!(body["analysis"]["method"], "smc_lite");
     assert!(body["analysis"]["trade"].is_null());

@@ -832,3 +832,134 @@ fn rejects_empty_and_nonfinite() {
     let png = render(&spec, &bars).expect("nan bar dropped by normaliser");
     assert_eq!(&png[0..4], &[137, 80, 78, 71]);
 }
+
+
+#[test]
+fn target_style_is_default_and_renders_1540x825() {
+    let bars = live_bars("live-GBPUSD.json");
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "target", "width": 1540, "height": 825
+    }))
+    .expect("target spec");
+    assert_eq!(spec.style, jfx_chart::ChartStyle::Target);
+    assert_eq!(spec.method, jfx_chart::AnalysisMethod::Smc);
+    let (png, _detected) = jfx_chart::render_with_detected(&spec, &bars).expect("target render");
+    assert_eq!(png_dims(&png), (1540, 825));
+    assert!(png.len() > 3000);
+
+    // Empty/absent style JSON also defaults to target + smc, and the CLI/API
+    // defaults share the same ChartSpec::default().
+    let default_spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1"
+    }))
+    .expect("default spec");
+    assert_eq!(default_spec.style, jfx_chart::ChartStyle::Target);
+    assert_eq!(default_spec.method, jfx_chart::AnalysisMethod::Smc);
+    assert_eq!(ChartSpec::default().style, jfx_chart::ChartStyle::Target);
+}
+
+#[test]
+fn target_layout_live_labels_no_overlap_and_trade_labels_uppercase() {
+    use jfx_chart::LabelRect;
+    for (file, expected_trade) in [
+        ("live-GBPUSD.json", None),
+        ("live-EURUSD.json", Some(true)),
+    ] {
+        let bars = live_bars(file);
+        let spec = ChartSpec::from_json_value(&serde_json::json!({
+            "symbol": if file.contains("EUR") { "EURUSD" } else { "GBPUSD" },
+            "timeframe": "H1", "style": "target", "method": "smc",
+            "width": 1540, "height": 825
+        }))
+        .expect("target spec");
+        let (png, _detected) =
+            jfx_chart::render_with_detected(&spec, &bars).expect("target render");
+        assert_eq!(png_dims(&png), (1540, 825));
+        let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("target layout");
+        let plot: LabelRect = layout.plot_rect;
+        for l in &layout.labels {
+            assert!(
+                l.rect.x >= plot.x - 1.0
+                    && l.rect.y >= plot.y - 1.0
+                    && l.rect.x1() <= plot.x1() + 1.0
+                    && l.rect.y1() <= plot.y1() + 1.0,
+                "{file}: label {:?} escapes plot: {:?}",
+                l.text,
+                l.rect
+            );
+            assert!(
+                !l.rect.overlaps(&layout.axis_label_rect, 0.0),
+                "{file}: label {:?} covers axis",
+                l.text
+            );
+        }
+        for i in 0..layout.labels.len() {
+            for j in (i + 1)..layout.labels.len() {
+                assert!(
+                    !layout.labels[i].rect.overlaps(&layout.labels[j].rect, 0.0),
+                    "{file}: labels {:?} and {:?} intersect",
+                    layout.labels[i].text,
+                    layout.labels[j].text
+                );
+            }
+        }
+        let texts: Vec<&str> = layout.labels.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.starts_with("BOS: broke ")), "{file}: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("now ")), "{file}: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("supply / OB ")), "{file}: {texts:?}");
+        let swings: Vec<_> = layout.labels.iter().filter(|l| l.kind == "swing").collect();
+        assert!(swings.iter().all(|l| l.text == "LH" || l.text == "HL"));
+        assert!(swings.iter().any(|l| l.text == "LH"), "{file}: no LH tags: {texts:?}");
+        let trades: Vec<_> = layout
+            .labels
+            .iter()
+            .filter(|l| l.kind == "trade_label")
+            .collect();
+        if expected_trade == Some(true) {
+            assert_eq!(trades.len(), 3, "{file}: {texts:?}");
+            let mut rights: Vec<f64> = Vec::new();
+            for t in &trades {
+                assert_eq!(t.text, t.text.to_uppercase(), "not uppercase: {}", t.text);
+                assert!(
+                    t.text.starts_with("STOP LOSS ")
+                        || t.text.starts_with("SELL LIMIT ")
+                        || t.text.starts_with("BUY LIMIT ")
+                        || t.text.starts_with("TAKE PROFIT "),
+                    "unexpected trade label: {}",
+                    t.text
+                );
+                rights.push(t.rect.x1());
+            }
+            assert!(
+                rights.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+                "{file}: trade labels not right aligned: {trades:?}"
+            );
+        } else {
+            assert!(trades.is_empty(), "{file}: unexpected trades {texts:?}");
+        }
+    }
+}
+
+#[test]
+fn target_trendline_extends_into_right_margin() {
+    let bars = fixture_bars();
+    let spec = ChartSpec::from_json_value(&serde_json::json!({
+        "symbol": "GBPUSD", "timeframe": "H1", "style": "target", "method": "smc",
+        "auto": true, "width": 1540, "height": 825,
+        "annotations": [
+            {"type": "trade", "side": "sell", "entry": 1.26, "stopLoss": 1.266, "takeProfit": 1.248}
+        ]
+    }))
+    .expect("target spec");
+    let layout = jfx_chart::hark_label_layout(&spec, &bars).expect("layout");
+    let plot = layout.plot_rect;
+    let trades: Vec<_> = layout
+        .labels
+        .iter()
+        .filter(|l| l.kind == "trade_label")
+        .collect();
+    assert_eq!(trades.len(), 3, "labels: {:?}", layout.labels);
+    for t in &trades {
+        assert!(t.rect.x > plot.x + plot.w * 0.75, "trade label not in margin: {:?}", t.rect);
+    }
+}

@@ -154,36 +154,41 @@ pub fn trade_label_texts(
     )
 }
 
-/// Renderer style: `"hark"` (default, port of
-/// `migration/charts/reference/hark_chart.py`) or `"classic"` (previous
-/// renderer, kept unchanged).
+/// Renderer style: `"target"` (default, proportional-font SMC chart),
+/// `"hark"` (port of `migration/charts/reference/hark_chart.py`) or
+/// `"classic"` (previous renderer, kept unchanged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChartStyle {
-    /// Hark-style default: last 110 bars, lookback 3, LH/HL1..3 trendline,
-    /// BOS segment, supply/demand zone and trade boxes as in the reference.
+    /// Target look: proportional font, left price axis, right margin for
+    /// projected trendline/levels, SMC analysis overlays.
     #[default]
+    Target,
+    /// Hark style: last 110 bars, lookback 3, LH/HL1..3 trendline,
+    /// BOS segment, supply/demand zone and trade boxes as in the reference.
     Hark,
     /// Previous renderer (all bars, timeframe lookback, classic overlays).
     Classic,
 }
 
 impl ChartStyle {
-    /// Parse `"hark" | "classic"` (case-insensitive).
+    /// Parse `"target" | "hark" | "classic"` (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "target" => Ok(Self::Target),
             "hark" => Ok(Self::Hark),
             "classic" => Ok(Self::Classic),
             other => Err(ChartError::InvalidSpec(format!(
-                "style must be \"hark\"|\"classic\", got '{other}'"
+                "style must be \"target\"|\"hark\"|\"classic\", got '{other}'"
             ))),
         }
     }
 
-    /// Wire value (`"hark"` / `"classic"`).
+    /// Wire value (`"target"` / `"hark"` / `"classic"`).
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Target => "target",
             Self::Hark => "hark",
             Self::Classic => "classic",
         }
@@ -1126,12 +1131,13 @@ pub struct ChartSpec {
     /// Price axis side: `true` = right (default), `false` = left.
     #[serde(default = "default_true")]
     pub price_axis_right: bool,
-    /// Renderer style (`"hark"` default, `"classic"` legacy).
+    /// Renderer style (`"target"` default, `"hark"` and `"classic"` legacy).
     /// JSON: `"style"`.
     #[serde(default)]
     pub style: ChartStyle,
-    /// Explained-analysis method: `"price_action"`, `"smc"`, or absent
-    /// (default = legacy `smc_lite` overlays, behaviour unchanged).
+    /// Explained-analysis method: `"price_action"`, `"smc"`, or `"smc_lite"`.
+    /// Absent defaults to `"smc"` for the `target` style and legacy `"smc_lite"`
+    /// for `hark`/`classic`.
     /// JSON: `"method"`.
     #[serde(default)]
     pub method: AnalysisMethod,
@@ -1182,8 +1188,8 @@ impl Default for ChartSpec {
             width: None,
             height: None,
             price_axis_right: true,
-            style: ChartStyle::Hark,
-            method: AnalysisMethod::SmcLite,
+            style: ChartStyle::Target,
+            method: AnalysisMethod::Smc,
             auto: AutoSpec::Off,
             swing_labels: SwingLabels::Key,
             auto_zone: true,
@@ -1267,14 +1273,20 @@ impl ChartSpec {
             })?,
         };
         let style = match value.get("style") {
-            None | Some(Value::Null) => ChartStyle::Hark,
+            None | Some(Value::Null) => ChartStyle::Target,
             Some(v) => ChartStyle::parse(
                 v.as_str()
                     .ok_or_else(|| ChartError::InvalidSpec("style must be a string".into()))?,
             )?,
         };
         let method = match value.get("method") {
-            None | Some(Value::Null) => AnalysisMethod::SmcLite,
+            None | Some(Value::Null) => {
+                if style == ChartStyle::Target {
+                    AnalysisMethod::Smc
+                } else {
+                    AnalysisMethod::SmcLite
+                }
+            }
             Some(v) => AnalysisMethod::parse(
                 v.as_str()
                     .ok_or_else(|| ChartError::InvalidSpec("method must be a string".into()))?,
@@ -2267,16 +2279,20 @@ pub fn render_with_analysis(
 /// `InvalidSpec` error. Shares its planning code with the renderer, so
 /// layout assertions on the result describe the rendered PNG.
 pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayout> {
-    if spec.style != ChartStyle::Hark {
+    if spec.style == ChartStyle::Classic {
         return Err(ChartError::InvalidSpec(
-            "hark_label_layout requires style \"hark\"".into(),
+            "hark_label_layout requires style \"hark\" or \"target\"".into(),
         ));
     }
     let bars = normalise_bars(bars);
     validate(spec, &bars)?;
-    let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
-    let shown = &bars[start..];
-    let detected = detect_hark(shown, spec.effective_lookback());
+    let (shown, detected): (&[Bar], Detected) = if spec.style == ChartStyle::Hark {
+        let start = bars.len().saturating_sub(HARK_SHOWN_BARS);
+        let shown = &bars[start..];
+        (shown, detect_hark(shown, spec.effective_lookback()))
+    } else {
+        (&bars[..], detect(&bars, spec.effective_lookback()))
+    };
     let analysis = analyse_bars(
         &spec.symbol,
         spec.method,
@@ -2290,6 +2306,22 @@ pub fn hark_label_layout(spec: &ChartSpec, bars: &[Bar]) -> Result<HarkLabelLayo
     } else {
         None
     };
+    if spec.style == ChartStyle::Target {
+        let plan = render::plan_target(&draw_spec, shown, &detected, for_draw)?;
+        return Ok(HarkLabelLayout {
+            labels: plan
+                .labels
+                .iter()
+                .map(|l| PlottedLabel {
+                    text: l.text.clone(),
+                    rect: l.rect,
+                    kind: l.kind.to_string(),
+                })
+                .collect(),
+            axis_label_rect: plan.axis_label_rect,
+            plot_rect: plan.plot_rect,
+        });
+    }
     let plan = render::plan_hark(&draw_spec, shown, &detected, for_draw)?;
     Ok(HarkLabelLayout {
         labels: plan
@@ -2480,15 +2512,30 @@ mod tests {
         assert!(!spec.auto_zone);
         assert_eq!(spec.style, ChartStyle::Classic);
         assert_eq!(spec.effective_lookback(), 5, "classic H1 auto default is 5");
-        // Default style is hark (lookback 3 even on H1); bad style rejected.
-        let hark = ChartSpec::from_json_value(&json!({
+        // Default style is target with the explained SMC method on H1
+        // (timeframe default lookback 5); explicit hark keeps lookback 3 and
+        // the legacy smc_lite method.
+        let target = ChartSpec::from_json_value(&json!({
             "symbol": "EURUSD", "timeframe": "H1", "auto": true
+        }))
+        .expect("parse target");
+        assert_eq!(target.style, ChartStyle::Target);
+        assert_eq!(target.method, AnalysisMethod::Smc);
+        assert_eq!(target.effective_lookback(), 5, "target H1 default is 5");
+        let hark = ChartSpec::from_json_value(&json!({
+            "symbol": "EURUSD", "timeframe": "H1", "auto": true, "style": "hark"
         }))
         .expect("parse hark");
         assert_eq!(hark.style, ChartStyle::Hark);
+        assert_eq!(hark.method, AnalysisMethod::SmcLite);
         assert_eq!(hark.effective_lookback(), 3, "hark lookback is 3");
-        let bad_style = ChartSpec::from_json_value(&json!({"style": "fancy"}));
-        assert!(matches!(bad_style, Err(ChartError::InvalidSpec(_))), "{bad_style:?}");
+        let bad = ChartSpec::from_json_value(&json!({"style": "fancy"}));
+        let err = bad.expect_err("bad style");
+        assert!(matches!(err, ChartError::InvalidSpec(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "invalid chart spec: style must be \"target\"|\"hark\"|\"classic\", got 'fancy'"
+        );
         let spec2 = ChartSpec::from_json_value(&json!({
             "symbol": "EURUSD", "timeframe": "M15", "auto": true
         }))

@@ -2,8 +2,8 @@
 
 Ask the journal to draw a candlestick chart with **your** analysis on it
 (trendlines, zones, levels, entry/SL/TP, labels) and get a PNG back.
-Rendering is pure Rust (`rust/crates/jfx_chart`, embedded bitmap font, no
-system fonts/native libs) behind the existing single Vercel function
+Rendering is pure Rust (`rust/crates/jfx_chart`, embedded bitmap font plus
+embedded DejaVu TTF for the target style, no system font/native libs) behind the existing single Vercel function
 (`api/rs.rs` → `jfx_api` router) — no new serverless function.
 
 ## `POST /api/charts/render`
@@ -26,8 +26,8 @@ also works. No key → `401 missing_api_key` / `invalid_api_key`.
     { "time": 1735689600, "open": 1.2700, "high": 1.2710, "low": 1.2690, "close": 1.2705 }
   ],                             // time: unix seconds (ms and ISO-8601 also accepted)
   "title": "GBPUSD H1 - my plan",
-  "style": "hark",               // "hark" (default) | "classic" (legacy renderer)
-  "method": "smc",               // "price_action" | "smc" | absent (legacy smc-lite)
+  "style": "target",             // "target" (default) | "hark" | "classic" (legacy renderers)
+  "method": "smc",               // "price_action" | "smc" | "smc_lite"; absent = smc for target, smc_lite for hark/classic
   "auto": true,                  // or {"lookback": 5}
   "swingLabels": "key",          // "key" (default) | "all" | "none"
   "autoZone": true,              // draw the auto supply/demand zone (default true)
@@ -40,14 +40,40 @@ When `bars` is absent, candles are loaded exactly as
 `GET /api/ctrader/candles` does (connected cTrader account, demo by
 default; override with `"isDemo": true|false`, `"accountId"`, or
 `"symbolId"`). `count` is clamped to 1–1000 (it caps how many bars are
-loaded; hark style then shows only the last 110 of them — see below).
+loaded; hark style then shows only the last 110 of them — see below;
+target and classic use all loaded bars).
 
-### `"style": "hark"` (default) vs `"classic"`
+### `"style": "target"` (default), `"hark"`, and `"classic"`
 
-`hark` is a port of `migration/charts/reference/hark_chart.py` and is the
-default style; `classic` keeps the previous renderer unchanged (all
-loaded bars, timeframe lookback 5 on H1 / 3 else, `swingLabels` modes,
-margin chip column, `SL … (22.0 pips)` / `1:2.00R` labels).
+`target` is the default style: a proportional-font (embedded DejaVu Sans /
+Sans Bold) SMC chart matching `migration/charts/reference/TARGET-GBPUSD-smc.png`.
+`hark` is a port of `migration/charts/reference/hark_chart.py`; `classic`
+keeps the previous renderer unchanged (all loaded bars, timeframe
+lookback 5 on H1 / 3 else, `swingLabels` modes, margin chip column,
+`SL … (22.0 pips)` / `1:2.00R` labels).
+
+Target differences:
+
+- Uses **all supplied bars** and the explained SMC detector by default
+  (`method: "smc"`; absent method resolves to `smc` for target,
+  `smc_lite` for hark/classic). Canvas defaults to **1540×825**.
+- Dark theme `#0f1115` background, subtle grid `#1d1e1e`, `#333` plot
+  frame, white centered title, left price axis with **3 decimals for
+  5-digit FX pairs**, UTC day labels (`08 Dec`, …) under the plot.
+- SMC overlays from `analysis`: amber dashed trendline through the
+  swing highs/lows extended into the right margin, bold amber `LH`/`HL`
+  swing tags, dotted white BOS/CHoCH level with
+  `BOS: broke <day> <low|high> <price>`, translucent supply/demand order
+  block with `H1 supply / OB <low>-<high>` label, and bold uppercase
+  right-aligned trade labels in the right margin (`STOP LOSS <price>`,
+  `SELL LIMIT`/`BUY LIMIT <price>`, `TAKE PROFIT <price>`). Grid,
+  labels and levels never overlap the price-axis numbers; labels avoid
+  each other. Legend line at top-right (`Bearish trendline (lower highs)` /
+  `Bullish trendline (higher lows)`) and a centered
+  `now <close> (new low|high <extreme>)` note near the last candle.
+- Explicit annotations (`hline`, `zone`, `trendline`, `trade`, …) still
+  work; target prioritises the analysed trade plan when present and
+  falls back to a `trade` annotation otherwise.
 
 Hark differences:
 
@@ -93,7 +119,9 @@ level labels (Entry/SL/TP/hline) are drawn as chips in a reserved axis
 margin sized for the longest label plus the price numbers, stacked
 vertically when they would collide — they are fully readable, never
 clipped, and never drawn over the price-axis numbers. In hark style
-they are bordered chips at the right end of the trade span (see above).
+they are bordered chips at the right end of the trade span (see above). In target
+style trade labels are bold uppercase text right-aligned in the right
+margin with full formatted prices (no boxes or shaded RR).
 Prices are formatted symbol-aware (5 decimals for FX, 3 for JPY pairs,
 2 for XAU/indices/crypto). The title sits top-left (classic also draws
 the `BOS … - trend …` status on its own line underneath it).
@@ -152,11 +180,12 @@ returns it):
 
 - `format: "png"` (default) → `200 image/png`, dark theme, green/red
   candles, price axis right (or `"priceAxis": "left"`), UTC time axis.
-  Optional `"width"`/`"height"` (default 1200×800 classic, 1320×770
-  hark, clamped 400×2400 / 300×1600).
+  Optional `"width"`/`"height"` (default 1540×825 target, 1200×800
+  classic, 1320×770 hark, clamped 400×2400 / 300×1600).
 - `format: "json"` → `200` JSON, same chart as base64 plus the detected
   structure (`style`, `bars_used`, `bars_shown`; in hark style
-  `detected` also carries `lower_highs`/`higher_lows` and `zone`):
+  `detected` also carries `lower_highs`/`higher_lows` and `zone`; target
+  returns all bars shown and the classic detection fields):
 
 ```json
 {
@@ -214,8 +243,9 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
 ```
 
 Query params: `symbol` (required), `timeframe=H1`, `count=120`,
-`style=hark|classic` (default `hark`; invalid → `400 invalid_spec`),
-`method=price_action|smc` (absent = legacy `smc_lite`; invalid →
+`style=target|hark|classic` (default `target`; invalid → `400 invalid_spec`),
+`method=price_action|smc|smc_lite` (absent = `smc` for target, legacy
+`smc_lite` for hark/classic; invalid →
 `400 invalid_spec`), `legend=true|false` (default `false`; invalid →
 `400 invalid_spec`), `auto=true` (default on GET; `auto=false` disables),
 `lookback`, `swingLabels=key|all|none`, `autoZone=true|false`,
@@ -224,8 +254,9 @@ Query params: `symbol` (required), `timeframe=H1`, `count=120`,
 
 ## Explained analysis (`"method"`)
 
-Accepted values: `"price_action"`, `"smc"`, and absent/`"smc_lite"`
-(default, legacy behaviour). The response JSON (`"format": "json"`) gains
+Accepted values: `"price_action"`, `"smc"`, and `"smc_lite"`. An absent
+method defaults to `"smc"` for the `target` style and legacy `"smc_lite"`
+for `hark`/`classic` (the old behaviour). The response JSON (`"format": "json"`) gains
 top-level `"method"` and `"analysis"`. By default the PNG shows **no text
 under the plot and no numbered markers** — the plot uses the full image
 height (as in the legacy layout); the full reasons live in the JSON
@@ -284,7 +315,7 @@ valid, fully-reasoned result.
   (< 50%), sells only from premium (> 50%). Trade: entry at the OB near
   edge, SL beyond the OB far edge (+2 pips), TP at the nearest unbroken
   opposite swing, minimum 1:2 RR.
-- **`smc_lite` (default)** — explains the legacy hark overlays
+- **`smc_lite`** (legacy default for hark/classic) — explains the legacy hark overlays
   (trendline, BOS, supply/demand zone) with bar-citing reasons and never
   proposes a trade; rendering is unchanged from before this field existed.
 

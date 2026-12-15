@@ -732,3 +732,47 @@ reasons stay in the JSON `analysis` (route `format: "json"` + CLI
   swing-tag amber for GBPUSD, plot bottom at `height - 32`; with
   `legend: true` the panel and badges return and the JSON analysis is
   unchanged.
+
+## Target style
+
+New default chart style `"style": "target"` (legacy `"hark"` and `"classic"`
+remain selectable). It matches `migration/charts/reference/TARGET-GBPUSD-smc.png`
+with an embedded proportional DejaVu Sans / DejaVu Sans Bold font
+(`fontdue`; fonts + license under `rust/crates/jfx_chart/fonts/`), a
+dark `#0f1115` canvas, left 3-decimal FX price axis, UTC day labels,
+centered title, amber dashed SMC trendline extended into the right
+margin, bold amber `LH`/`HL` tags, dotted BOS/CHoCH level with
+`BOS: broke <day> <low|high> <price>`, translucent supply/demand order
+block label (`H1 supply / OB …`), right-margin bold uppercase trade
+labels (`STOP LOSS`, `SELL/BUY LIMIT`, `TAKE PROFIT`), top-right legend
+and centered `now … (new low/high …)` note. Label placement is shared
+with `hark_label_layout` so target labels never overlap each other, the
+price-axis numbers, or escape the plot.
+
+Defaults changed accordingly: absent `style` resolves to `target`; absent
+`method` resolves to `smc` for target (legacy `smc_lite` for explicit
+hark/classic); target defaults to 1540×825 and uses all supplied bars.
+Explicit hark/classic specs keep their prior defaults and look. The
+fragment `hark_label_layout` now also accepts target specs.
+
+Fixtures rendered from `rust/` with the CLI and force-added:
+
+```bash
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec /tmp/target-gbp.json --bars ../migration/charts/live-GBPUSD.json \
+  --out ../migration/charts/target-GBPUSD.png
+cargo run -q -p jfx_chart --bin jfx-chart -- \
+  --spec /tmp/target-eur.json --bars ../migration/charts/live-EURUSD.json \
+  --out ../migration/charts/target-EURUSD.png
+git add -f migration/charts/target-GBPUSD.png migration/charts/target-EURUSD.png
+```
+
+`target-GBPUSD.png` shows the live GBPUSD detector output (3 LH tags,
+BOS 1.29001, sell order block, `now 1.28503 (new low 1.28410)`), and
+`target-EURUSD.png` shows the live EURUSD sell plan with uppercase
+`STOP LOSS 1.07857`, `SELL LIMIT 1.07822`, `TAKE PROFIT 1.07544` in the
+right margin. Tests: `target_style_is_default_and_renders_1540x825`,
+`target_layout_live_labels_no_overlap_and_trade_labels_uppercase`,
+`target_trendline_extends_into_right_margin`, updated default assertions
+in the chart/API route tests, plus `cargo test --workspace` and
+`cargo clippy --workspace -- -D warnings` all passing.

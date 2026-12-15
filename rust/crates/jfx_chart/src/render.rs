@@ -1,6 +1,9 @@
 //! Rasteriser: supersampled RGB canvas -> downsampled PNG (pure Rust).
 
 use std::io::Write;
+use std::sync::OnceLock;
+
+use fontdue::{Font, FontSettings};
 
 use crate::font_data::{GLYPHS_BOLD, GLYPHS_REGULAR, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
 use crate::{
@@ -28,6 +31,54 @@ const HARK_LAVENDER: [u8; 3] = [179, 157, 219]; // #b39ddb
 const HARK_LH: [u8; 3] = [255, 183, 77]; // #ffb74d
 const HARK_BOS: [u8; 3] = [255, 152, 0]; // #ff9800
 const HARK_ENTRY: [u8; 3] = [100, 181, 246]; // #64b5f6
+// Target style palette (matches TARGET-GBPUSD-smc.png).
+const TARGET_BG: [u8; 3] = [15, 17, 21]; // #0f1115
+const TARGET_GRID: [u8; 3] = [29, 30, 30]; // #1d1e1e
+const TARGET_BORDER: [u8; 3] = [51, 51, 51]; // #333333
+const TARGET_TEXT: [u8; 3] = [187, 187, 187]; // #bbbbbb
+const TARGET_WHITE: [u8; 3] = [255, 255, 255];
+const TARGET_TREND: [u8; 3] = [255, 193, 7]; // #ffc107
+const TARGET_LH: [u8; 3] = [255, 179, 0]; // #ffb300
+const TARGET_ENTRY: [u8; 3] = [66, 165, 245]; // #42a5f5
+const TARGET_GREEN: [u8; 3] = [102, 187, 106]; // #66bb6a
+const TARGET_LEGEND_BG: [u8; 3] = [23, 26, 32]; // #171a20
+const TARGET_LEGEND_BORDER: [u8; 3] = [131, 131, 133]; // #838385
+const TARGET_ZONE_SUPPLY_TEXT: [u8; 3] = [255, 138, 128]; // #ff8a80
+const TARGET_ZONE_DEMAND_TEXT: [u8; 3] = [165, 214, 167]; // #a5d6a7
+const TARGET_BOS_TEXT: [u8; 3] = [224, 224, 224]; // #e0e0e0
+
+static TARGET_FONT_REGULAR: OnceLock<Font> = OnceLock::new();
+static TARGET_FONT_BOLD: OnceLock<Font> = OnceLock::new();
+
+fn target_font(bold: bool) -> &'static Font {
+    let cell = if bold {
+        &TARGET_FONT_BOLD
+    } else {
+        &TARGET_FONT_REGULAR
+    };
+    cell.get_or_init(|| {
+        let bytes: &'static [u8] = if bold {
+            include_bytes!("../fonts/DejaVuSans-Bold.ttf")
+        } else {
+            include_bytes!("../fonts/DejaVuSans.ttf")
+        };
+        Font::from_bytes(bytes, FontSettings::default())
+            .expect("embedded DejaVu Sans font parses")
+    })
+}
+
+fn target_text_width(text: &str, size: f64, bold: bool) -> f64 {
+    let font = target_font(bold);
+    let clean = sanitize_label(text);
+    clean
+        .chars()
+        .map(|ch| font.metrics(ch, size as f32).advance_width as f64)
+        .sum()
+}
+
+fn target_line_h(size: f64) -> f64 {
+    size * 1.2
+}
 
 fn parse_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
@@ -261,6 +312,58 @@ impl Canvas {
         self.line(rect.x, rect.y, rect.x, rect.y1(), fg, 1.0, LineStyle::Solid);
         self.line(rect.x1(), rect.y, rect.x1(), rect.y1(), fg, 1.0, LineStyle::Solid);
         self.text(rect.x + 3.0, rect.y + 2.0, text, 1, fg, false, Align::Left);
+    }
+
+    /// Draw text with the embedded proportional TTF at final coordinates.
+    /// `y` is the top of the line box; returns the drawn advance width.
+    #[allow(clippy::too_many_arguments)]
+    fn ttf_text(
+        &mut self,
+        x: f64,
+        y: f64,
+        text: &str,
+        size: f64,
+        c: [u8; 3],
+        bold: bool,
+        align: Align,
+    ) -> f64 {
+        let font = target_font(bold);
+        let clean = sanitize_label(text);
+        let text = clean.as_str();
+        let width = target_text_width(text, size, bold);
+        let start_x = match align {
+            Align::Left => x,
+            Align::Center => x - width / 2.0,
+            Align::Right => x - width,
+        };
+        let px = (size * SS as f64) as f32;
+        let ascent = font
+            .horizontal_line_metrics(px)
+            .map_or(px as f64 * 0.8, |m| m.ascent as f64);
+        let baseline = y * SS as f64 + ascent;
+        let mut pen = start_x * SS as f64;
+        for ch in text.chars() {
+            let (m, bitmap) = font.rasterize(ch, px);
+            if m.width > 0 && m.height > 0 {
+                let gx = pen.round() as i32 + m.xmin;
+                let gy = (baseline - m.ymin as f64 - m.height as f64).round() as i32;
+                for row in 0..m.height {
+                    for col in 0..m.width {
+                        let cov = bitmap[row * m.width + col];
+                        if cov > 0 {
+                            self.blend(
+                                gx + col as i32,
+                                gy + row as i32,
+                                c,
+                                cov as f64 / 255.0,
+                            );
+                        }
+                    }
+                }
+            }
+            pen += m.advance_width as f64;
+        }
+        width
     }
 
     fn to_rgb_rows(&self) -> Vec<u8> {
@@ -573,10 +676,10 @@ pub fn draw(
     detected: &Detected,
     analysis: Option<&Analysis>,
 ) -> Result<Vec<u8>> {
-    if spec.style == ChartStyle::Hark {
-        draw_hark(spec, bars, detected, analysis)
-    } else {
-        draw_classic(spec, bars, detected)
+    match spec.style {
+        ChartStyle::Hark => draw_hark(spec, bars, detected, analysis),
+        ChartStyle::Target => draw_target(spec, bars, detected, analysis),
+        ChartStyle::Classic => draw_classic(spec, bars, detected),
     }
 }
 
@@ -1273,6 +1376,7 @@ pub(crate) struct PlannedLabel {
     pub kind: &'static str,
     pub bold: bool,
     pub chip: bool,
+    pub size: f64,
 }
 
 /// Hark geometry + label plan shared by `draw_hark` and
@@ -1585,6 +1689,7 @@ pub(crate) fn plan_hark(
             kind: "trade_chip",
             bold: false,
             chip: true,
+            size: 0.0,
         });
     }
     for a in &spec.annotations {
@@ -1606,6 +1711,7 @@ pub(crate) fn plan_hark(
                 kind: "hline_chip",
                 bold: false,
                 chip: true,
+                size: 0.0,
             });
         }
     }
@@ -1779,6 +1885,7 @@ pub(crate) fn plan_hark(
             kind: m.kind,
             bold: m.bold,
             chip: false,
+            size: 0.0,
         });
     }
 
@@ -1812,6 +1919,7 @@ pub(crate) fn plan_hark(
                     kind: "explain_badge",
                     bold: true,
                     chip: false,
+                    size: 0.0,
                 });
             }
         }
@@ -2371,6 +2479,1101 @@ fn draw_hark(
     canvas.line(x0, y1, x1, y1, HARK_GRID, 1.0, LineStyle::Solid);
     canvas.line(x0, y0, x0, y1, HARK_GRID, 1.0, LineStyle::Solid);
     canvas.line(x1, y0, x1, y1, HARK_GRID, 1.0, LineStyle::Solid);
+
+    let rows = canvas.to_rgb_rows();
+    encode_png(&rows, width, height)
+}
+
+
+// ---------------------------------------------------------------------------
+// Target style ("style": "target"): proportional-font SMC chart matching
+// migration/charts/reference/TARGET-GBPUSD-smc.png.
+// ---------------------------------------------------------------------------
+
+fn target_trim_price(symbol: &str, price: f64) -> String {
+    let raw = fmt_price(symbol, price);
+    if raw.contains('.') {
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    raw
+}
+
+fn target_axis_label(symbol: &str, price: f64) -> String {
+    if crate::price_decimals(symbol, price) == 5 {
+        format!("{price:.3}")
+    } else {
+        fmt_price(symbol, price)
+    }
+}
+
+fn target_time_index(bars: &[Bar], time: i64) -> Option<f64> {
+    bars.iter()
+        .position(|b| b.time == time)
+        .map(|i| i as f64)
+}
+
+struct TargetTrend {
+    direction: String,
+    points: Vec<(f64, f64)>,
+}
+
+struct TargetZone {
+    from_price: f64,
+    to_price: f64,
+    start_idx: f64,
+    supply: bool,
+    label: String,
+}
+
+struct TargetBos {
+    swing_idx: f64,
+    price: f64,
+    label: String,
+}
+
+struct TargetTrade {
+    side: String,
+    entry: f64,
+    stop_loss: f64,
+    take_profit: f64,
+    start_idx: f64,
+}
+
+struct TargetElements {
+    trend: Option<TargetTrend>,
+    swing_tags: Vec<(f64, f64, String)>,
+    zone: Option<TargetZone>,
+    bos: Option<TargetBos>,
+    trades: Vec<TargetTrade>,
+    legend: Option<String>,
+    now_text: Option<String>,
+    now_up: bool,
+}
+
+fn target_elements(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> TargetElements {
+    let nf = bars.len() as f64;
+    let last_close = bars.last().map_or(0.0, |b| b.close);
+    let mut elems = TargetElements {
+        trend: None,
+        swing_tags: Vec::new(),
+        zone: None,
+        bos: None,
+        trades: Vec::new(),
+        legend: None,
+        now_text: None,
+        now_up: false,
+    };
+
+    // Trendline: detected trend swings, else the analysed trendline object.
+    let mut trend_pts: Vec<(f64, f64)> = Vec::new();
+    let mut trend_dir: Option<String> = None;
+    if let Some(t) = &detected.trend {
+        if t.points.len() >= 2 {
+            let pts: Vec<(f64, f64)> = t
+                .points
+                .iter()
+                .filter_map(|p| target_time_index(bars, p.time).map(|i| (i, p.price)))
+                .collect();
+            if pts.len() >= 2 {
+                trend_pts = pts;
+                trend_dir = Some(t.direction.clone());
+            }
+        }
+    }
+    if trend_pts.len() < 2 {
+        if let Some(a) = analysis {
+            if let Some(o) = a.objects.iter().rev().find(|o| o.kind == "trendline") {
+                let pts: Vec<(f64, f64)> = o
+                    .bar_times
+                    .iter()
+                    .zip(o.prices.iter())
+                    .filter_map(|(t, p)| target_time_index(bars, *t).map(|i| (i, *p)))
+                    .collect();
+                if pts.len() >= 2 {
+                    let first = pts[0].1;
+                    let last = pts[pts.len() - 1].1;
+                    trend_dir = Some(if last < first { "down" } else { "up" }.to_string());
+                    trend_pts = pts;
+                }
+            }
+        }
+    }
+    if trend_pts.len() >= 2 {
+        let dir = trend_dir.unwrap_or_else(|| {
+            if trend_pts[trend_pts.len() - 1].1 < trend_pts[0].1 {
+                "down".to_string()
+            } else {
+                "up".to_string()
+            }
+        });
+        let tag = if dir == "down" { "LH" } else { "HL" };
+        for &(idx, price) in &trend_pts {
+            elems.swing_tags.push((idx, price, tag.to_string()));
+        }
+        elems.legend = Some(if dir == "down" {
+            "Bearish trendline (lower highs)".to_string()
+        } else {
+            "Bullish trendline (higher lows)".to_string()
+        });
+        elems.trend = Some(TargetTrend {
+            direction: dir,
+            points: trend_pts,
+        });
+    }
+
+    // Order block / supply-demand zone.
+    let tf = spec.timeframe.trim().to_ascii_uppercase();
+    if let Some(a) = analysis {
+        if let Some(o) = a
+            .objects
+            .iter()
+            .rev()
+            .find(|o| matches!(o.kind.as_str(), "order_block" | "supply_zone" | "demand_zone"))
+        {
+            let lo = o
+                .prices
+                .first()
+                .zip(o.prices.get(1))
+                .map(|(a, b)| a.min(*b));
+            let hi = o
+                .prices
+                .first()
+                .zip(o.prices.get(1))
+                .map(|(a, b)| a.max(*b));
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                let supply = if o.kind == "supply_zone" {
+                    true
+                } else if o.kind == "demand_zone" {
+                    false
+                } else {
+                    match a.bias.as_str() {
+                        "sell" => true,
+                        "buy" => false,
+                        _ => (lo + hi) / 2.0 >= last_close,
+                    }
+                };
+                let start_idx = o
+                    .bar_times
+                    .first()
+                    .and_then(|t| target_time_index(bars, *t))
+                    .unwrap_or((nf - 1.0).max(0.0));
+                elems.zone = Some(TargetZone {
+                    from_price: lo,
+                    to_price: hi,
+                    start_idx,
+                    supply,
+                    label: format!(
+                        "{tf} {} / OB {}-{}",
+                        if supply { "supply" } else { "demand" },
+                        target_trim_price(&spec.symbol, lo),
+                        target_trim_price(&spec.symbol, hi)
+                    ),
+                });
+            }
+        }
+    }
+    if elems.zone.is_none() {
+        if let Some(z) = detected.auto_zone.as_ref().or(detected.zone.as_ref()) {
+            let supply = z.kind == "supply";
+            let lo = z.from_price.min(z.to_price);
+            let hi = z.from_price.max(z.to_price);
+            let start_idx = target_time_index(bars, z.time).unwrap_or((nf - 1.0).max(0.0));
+            elems.zone = Some(TargetZone {
+                from_price: lo,
+                to_price: hi,
+                start_idx,
+                supply,
+                label: format!(
+                    "{tf} {} / OB {}-{}",
+                    if supply { "supply" } else { "demand" },
+                    target_trim_price(&spec.symbol, lo),
+                    target_trim_price(&spec.symbol, hi)
+                ),
+            });
+        }
+    }
+
+    // BOS/CHoCH: dotted white level + "BOS: broke <day> <low|high> <price>".
+    if let Some(a) = analysis {
+        if let Some(o) = a
+            .objects
+            .iter()
+            .rev()
+            .find(|o| matches!(o.kind.as_str(), "bos" | "choch"))
+        {
+            if let (Some(price), Some(swing_t)) = (o.prices.first().copied(), o.bar_times.first().copied()) {
+                let swing_idx = target_time_index(bars, swing_t).unwrap_or(0.0);
+                let side = if a.bias == "buy" {
+                    "high"
+                } else if a.bias == "sell" {
+                    "low"
+                } else if detected.bos.as_ref().is_some_and(|b| b.direction == "up") {
+                    "high"
+                } else {
+                    "low"
+                };
+                let day = chrono::DateTime::<chrono::Utc>::from_timestamp(swing_t, 0)
+                    .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+                    .format("%d %b")
+                    .to_string();
+                elems.bos = Some(TargetBos {
+                    swing_idx,
+                    price,
+                    label: format!(
+                        "BOS: broke {} {} {}",
+                        day,
+                        side,
+                        fmt_price(&spec.symbol, price)
+                    ),
+                });
+            }
+        }
+    }
+    if elems.bos.is_none() {
+        if let Some(b) = &detected.bos {
+            let swing_idx = target_time_index(bars, b.swing_time).unwrap_or(0.0);
+            let day = chrono::DateTime::<chrono::Utc>::from_timestamp(b.swing_time, 0)
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+                .format("%d %b")
+                .to_string();
+            let side = if b.direction == "up" { "high" } else { "low" };
+            elems.bos = Some(TargetBos {
+                swing_idx,
+                price: b.swing_price,
+                label: format!(
+                    "BOS: broke {} {} {}",
+                    day,
+                    side,
+                    fmt_price(&spec.symbol, b.swing_price)
+                ),
+            });
+        }
+    }
+
+    // Trade plan: analysed trade first, else explicit trade annotations.
+    if let Some(a) = analysis {
+        if let Some(t) = &a.trade {
+            let ob_time = a
+                .objects
+                .iter()
+                .rev()
+                .find(|o| o.kind == "order_block")
+                .and_then(|o| o.bar_times.first().copied());
+            let start_idx = ob_time
+                .and_then(|t| target_time_index(bars, t))
+                .unwrap_or_else(|| (nf - 18.0).max(0.0));
+            elems.trades.push(TargetTrade {
+                side: t.side.clone(),
+                entry: t.entry,
+                stop_loss: t.stop_loss,
+                take_profit: t.take_profit,
+                start_idx: start_idx.min((nf - 1.0).max(0.0)),
+            });
+        }
+    }
+    if elems.trades.is_empty() {
+        for a in &spec.annotations {
+            if let Annotation::Trade {
+                side,
+                entry,
+                stop_loss,
+                take_profit,
+                time,
+                ..
+            } = a
+            {
+                let start_idx = time
+                    .and_then(|t| target_time_index(bars, t))
+                    .unwrap_or_else(|| (nf - 18.0).max(0.0));
+                elems.trades.push(TargetTrade {
+                    side: side.clone(),
+                    entry: *entry,
+                    stop_loss: *stop_loss,
+                    take_profit: *take_profit,
+                    start_idx: start_idx.min((nf - 1.0).max(0.0)),
+                });
+            }
+        }
+    }
+
+    // "now <close> (new low/high <extreme>)" note.
+    let up = elems
+        .trend
+        .as_ref()
+        .is_some_and(|t| t.direction == "up")
+        || analysis.is_some_and(|a| a.bias == "buy");
+    if let Some(last) = bars.last() {
+        let extreme = if up {
+            bars.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            bars.iter().map(|b| b.low).fold(f64::INFINITY, f64::min)
+        };
+        elems.now_up = up;
+        elems.now_text = Some(format!(
+            "now {} ({} {})",
+            fmt_price(&spec.symbol, last.close),
+            if up { "new high" } else { "new low" },
+            fmt_price(&spec.symbol, extreme)
+        ));
+    }
+    elems
+}
+
+pub(crate) struct TargetPlan {
+    pub width: u32,
+    pub height: u32,
+    pub x0: f64,
+    pub x1: f64,
+    pub y0: f64,
+    pub y1: f64,
+    pub bar_x0: f64,
+    pub bar_x1: f64,
+    pub line_end: f64,
+    pub p_lo: f64,
+    pub p_hi: f64,
+    pub ticks: Vec<(f64, String)>,
+    pub day_ticks: Vec<(usize, String)>,
+    pub axis_label_rect: LabelRect,
+    pub plot_rect: LabelRect,
+    pub labels: Vec<PlannedLabel>,
+}
+
+impl TargetPlan {
+    fn y_for_price(&self, price: f64) -> f64 {
+        if (self.p_hi - self.p_lo).abs() < f64::EPSILON {
+            return (self.y0 + self.y1) / 2.0;
+        }
+        self.y1 - (price - self.p_lo) / (self.p_hi - self.p_lo) * (self.y1 - self.y0)
+    }
+}
+
+fn target_trade_texts(
+    symbol: &str,
+    trade: &TargetTrade,
+) -> [(String, [u8; 3], f64); 3] {
+    let side = if trade.side.eq_ignore_ascii_case("buy") {
+        "BUY"
+    } else {
+        "SELL"
+    };
+    [
+        (
+            format!("STOP LOSS {}", fmt_price(symbol, trade.stop_loss)),
+            DOWN,
+            trade.stop_loss,
+        ),
+        (
+            format!("{side} LIMIT {}", fmt_price(symbol, trade.entry)),
+            TARGET_ENTRY,
+            trade.entry,
+        ),
+        (
+            format!("TAKE PROFIT {}", fmt_price(symbol, trade.take_profit)),
+            TARGET_GREEN,
+            trade.take_profit,
+        ),
+    ]
+}
+
+fn place_in_column(
+    mut rect: LabelRect,
+    obstacles: &[LabelRect],
+    bounds: LabelRect,
+    gap: f64,
+) -> LabelRect {
+    let max_y = (bounds.y1() - rect.h).max(bounds.y);
+    let desired_y = rect.y.clamp(bounds.y, max_y);
+    let step = rect.h + gap;
+    let max_k = ((bounds.h / step).ceil() as i32).max(1);
+    for k in 0..=max_k {
+        for sign in [1.0f64, -1.0] {
+            let y = (desired_y + sign * k as f64 * step).clamp(bounds.y, max_y);
+            rect.y = y;
+            if obstacles.iter().all(|o| !rect.overlaps(o, 0.0)) {
+                return rect;
+            }
+            if k == 0 {
+                break;
+            }
+        }
+    }
+    rect.y = desired_y;
+    rect
+}
+
+pub(crate) fn plan_target(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> Result<TargetPlan> {
+    let width = spec.width.unwrap_or(1540).clamp(400, 2400);
+    let height = spec.height.unwrap_or(825).clamp(300, 1600);
+    let fw = width as f64;
+    let fh = height as f64;
+    let n = bars.len();
+    if n == 0 {
+        return Err(ChartError::Render("no finite prices".into()));
+    }
+    let nf = n as f64;
+    let elems = target_elements(spec, bars, detected, analysis);
+
+    let mut p_lo = f64::INFINITY;
+    let mut p_hi = f64::NEG_INFINITY;
+    for b in bars {
+        p_lo = p_lo.min(b.low);
+        p_hi = p_hi.max(b.high);
+    }
+    for tr in &elems.trades {
+        p_lo = p_lo.min(tr.entry).min(tr.stop_loss).min(tr.take_profit);
+        p_hi = p_hi.max(tr.entry).max(tr.stop_loss).max(tr.take_profit);
+    }
+    if let Some(z) = &elems.zone {
+        p_lo = p_lo.min(z.from_price).min(z.to_price);
+        p_hi = p_hi.max(z.from_price).max(z.to_price);
+    }
+    if let Some(b) = &elems.bos {
+        p_lo = p_lo.min(b.price);
+        p_hi = p_hi.max(b.price);
+    }
+    if let Some(tr) = &elems.trend {
+        for &(_, p) in &tr.points {
+            p_lo = p_lo.min(p);
+            p_hi = p_hi.max(p);
+        }
+    }
+    if !p_lo.is_finite() || !p_hi.is_finite() {
+        return Err(ChartError::Render("no finite prices".into()));
+    }
+    if (p_hi - p_lo).abs() < f64::EPSILON {
+        p_lo -= 0.5;
+        p_hi += 0.5;
+    }
+    let pad = (p_hi - p_lo) * 0.05;
+    p_lo -= pad;
+    p_hi += pad;
+
+    let step = nice_step_hark(p_hi - p_lo, 6.0);
+    let mut ticks: Vec<(f64, String)> = Vec::new();
+    let mut tick = (p_lo / step).ceil() * step;
+    while tick <= p_hi + step * 1e-9 {
+        let clean = if tick.abs() < step * 1e-9 { 0.0 } else { tick };
+        ticks.push((clean, target_axis_label(&spec.symbol, clean)));
+        tick += step;
+    }
+    let tick_w = ticks
+        .iter()
+        .map(|(_, l)| target_text_width(l, 14.0, false))
+        .fold(0.0f64, f64::max);
+    let x0 = (tick_w + 32.0).max(fw * 72.0 / 1540.0).min(fw * 0.25);
+    let x1 = fw - (fw * 84.0 / 1540.0).max(24.0);
+    let y0 = (fh * 41.0 / 825.0).max(30.0);
+    let y1 = fh - (fh * 42.0 / 825.0).max(22.0);
+    let plot_rect = LabelRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(1.0),
+        h: (y1 - y0).max(1.0),
+    };
+    let axis_label_rect = LabelRect {
+        x: 0.0,
+        y: y0,
+        w: (x0 - 12.0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    };
+    let bar_x0 = x0 + 10.0;
+    let bar_x1 = x0 + (x1 - x0) * 0.77;
+
+    // Day ticks at UTC day boundaries (weekends compressed because x is by
+    // bar index); skip days with too few bars (e.g. the 2 Sunday bars) when
+    // the next day label would collide.
+    let mut groups: Vec<(String, String, usize, usize)> = Vec::new();
+    for (i, b) in bars.iter().enumerate() {
+        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(b.time, 0)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+        let key = dt.format("%Y-%m-%d").to_string();
+        if let Some(last) = groups.last_mut() {
+            if last.0 == key {
+                last.3 += 1;
+                continue;
+            }
+        }
+        groups.push((key, dt.format("%d %b").to_string(), i, 1));
+    }
+    let mut day_ticks: Vec<(usize, String)> = Vec::new();
+    let mut prev_day_x: Option<(f64, f64)> = None;
+    for (key, label, idx, count) in groups {
+        let _ = key;
+        if idx != 0 && count < 4 {
+            continue;
+        }
+        let x = if n <= 1 {
+            (bar_x0 + bar_x1) / 2.0
+        } else {
+            bar_x0 + idx as f64 / (nf - 1.0) * (bar_x1 - bar_x0)
+        };
+        let w = target_text_width(&label, 14.0, false);
+        if let Some((px, pw)) = prev_day_x {
+            if (x - px).abs() < (w + pw) / 2.0 + 4.0 {
+                continue;
+            }
+        }
+        prev_day_x = Some((x, w));
+        day_ticks.push((idx, label));
+    }
+
+    let bounds = LabelRect {
+        x: x0 + 2.0,
+        y: y0 + 2.0,
+        w: (x1 - x0 - 4.0).max(0.0),
+        h: (y1 - y0 - 4.0).max(0.0),
+    };
+    let mut labels: Vec<PlannedLabel> = Vec::new();
+    let mut obstacles: Vec<LabelRect> = Vec::new();
+
+    // Legend box (top-right) is fixed; trade labels resolve around it.
+    let legend_label = elems.legend.clone();
+    if let Some(text) = &legend_label {
+        let tw = target_text_width(text, 14.0, false);
+        let box_w = 56.0 + tw;
+        let box_h = 27.0;
+        let bx = (x1 - 9.0 - box_w).max(x0 + 2.0);
+        let by = (y0 + 6.0).min((y1 - box_h - 2.0).max(y0 + 2.0));
+        let rect = LabelRect {
+            x: bx,
+            y: by,
+            w: box_w,
+            h: box_h,
+        };
+        labels.push(PlannedLabel {
+            text: text.clone(),
+            rect,
+            color: TARGET_WHITE,
+            kind: "legend",
+            bold: false,
+            chip: false,
+            size: 14.0,
+        });
+        obstacles.push(rect);
+    }
+
+    // Trade label column width determines where the projected lines end.
+    let mut trade_texts: Vec<(String, [u8; 3], f64)> = Vec::new();
+    for tr in &elems.trades {
+        for (text, color, price) in target_trade_texts(&spec.symbol, tr) {
+            trade_texts.push((text, color, price));
+        }
+    }
+    let max_trade_w = trade_texts
+        .iter()
+        .map(|(t, _, _)| target_text_width(t, 13.0, true))
+        .fold(0.0f64, f64::max);
+    let label_right = x1 - 6.0;
+    let line_end = if max_trade_w > 0.0 {
+        (label_right - max_trade_w - 6.0).max(bar_x1 + 20.0)
+    } else {
+        x1 - 18.0
+    };
+
+    let y_for_price = |price: f64| {
+        if (p_hi - p_lo).abs() < f64::EPSILON {
+            (y0 + y1) / 2.0
+        } else {
+            y1 - (price - p_lo) / (p_hi - p_lo) * (y1 - y0)
+        }
+    };
+
+    // Trade labels: right-aligned column, vertically de-overlapped while
+    // preserving the exact right edge.
+    let mut trade_desired: Vec<(String, [u8; 3], LabelRect)> = Vec::new();
+    for (text, color, price) in trade_texts {
+        let w = target_text_width(&text, 13.0, true);
+        let h = target_line_h(13.0);
+        let y = (y_for_price(price) - h / 2.0).clamp(bounds.y, (bounds.y1() - h).max(bounds.y));
+        trade_desired.push((
+            text,
+            color,
+            LabelRect {
+                x: label_right - w,
+                y,
+                w,
+                h,
+            },
+        ));
+    }
+    trade_desired.sort_by(|a, b| {
+        a.2.y
+            .partial_cmp(&b.2.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (text, color, desired) in trade_desired {
+        let rect = place_in_column(desired, &obstacles, bounds, 3.0);
+        obstacles.push(rect);
+        labels.push(PlannedLabel {
+            text,
+            rect,
+            color,
+            kind: "trade_label",
+            bold: true,
+            chip: false,
+            size: 13.0,
+        });
+    }
+
+    // Zone label inside the zone rectangle (right side, vertically centred).
+    if let Some(z) = &elems.zone {
+        let zy_top = y_for_price(z.from_price.max(z.to_price));
+        let zy_bot = y_for_price(z.from_price.min(z.to_price));
+        let h = target_line_h(13.0);
+        let tw = target_text_width(&z.label, 13.0, false);
+        let desired = LabelRect {
+            x: (line_end - 8.0 - tw).max(x0 + 4.0),
+            y: (((zy_top + zy_bot) / 2.0 - h / 2.0)
+                .clamp(zy_top + 2.0, (zy_bot - h - 2.0).max(zy_top + 2.0)))
+            .clamp(bounds.y, (bounds.y1() - h).max(bounds.y)),
+            w: tw,
+            h,
+        };
+        let anchor = (
+            desired.x + desired.w / 2.0,
+            desired.y + desired.h / 2.0,
+        );
+        let rect = crate::resolve_label_rect(&desired, anchor, &obstacles, bounds, 2.0);
+        obstacles.push(rect);
+        labels.push(PlannedLabel {
+            text: z.label.clone(),
+            rect,
+            color: if z.supply {
+                TARGET_ZONE_SUPPLY_TEXT
+            } else {
+                TARGET_ZONE_DEMAND_TEXT
+            },
+            kind: "zone",
+            bold: false,
+            chip: false,
+            size: 13.0,
+        });
+    }
+
+    // Trend swing tags ("LH"/"HL") — bold amber above highs / below lows.
+    if let Some(tr) = &elems.trend {
+        let down = tr.direction == "down";
+        for (idx, price, tag) in &elems.swing_tags {
+            let sx = if n <= 1 {
+                (bar_x0 + bar_x1) / 2.0
+            } else {
+                bar_x0 + *idx / (nf - 1.0) * (bar_x1 - bar_x0)
+            };
+            let sy = y_for_price(*price);
+            let tw = target_text_width(tag, 14.0, true);
+            let h = target_line_h(14.0);
+            let desired = if down {
+                LabelRect {
+                    x: sx - tw / 2.0,
+                    y: sy - h - 8.0,
+                    w: tw,
+                    h,
+                }
+            } else {
+                LabelRect {
+                    x: sx - tw / 2.0,
+                    y: sy + 8.0,
+                    w: tw,
+                    h,
+                }
+            };
+            let rect = crate::resolve_label_rect(&desired, (sx, sy), &obstacles, bounds, 2.0);
+            obstacles.push(rect);
+            labels.push(PlannedLabel {
+                text: tag.clone(),
+                rect,
+                color: TARGET_LH,
+                kind: "swing",
+                bold: true,
+                chip: false,
+                size: 14.0,
+            });
+        }
+    }
+
+    // BOS text above the dotted level.
+    if let Some(b) = &elems.bos {
+        let ly = y_for_price(b.price);
+        if ly >= y0 && ly <= y1 {
+            let sx = if n <= 1 {
+                (bar_x0 + bar_x1) / 2.0
+            } else {
+                bar_x0 + b.swing_idx / (nf - 1.0) * (bar_x1 - bar_x0)
+            };
+            let tw = target_text_width(&b.label, 14.0, false);
+            let h = target_line_h(14.0);
+            let desired = LabelRect {
+                x: (sx + 22.0).min((x1 - tw - 2.0).max(x0 + 2.0)),
+                y: ly - h - 6.0,
+                w: tw,
+                h,
+            };
+            let rect = crate::resolve_label_rect(&desired, (sx, ly), &obstacles, bounds, 2.0);
+            obstacles.push(rect);
+            labels.push(PlannedLabel {
+                text: b.label.clone(),
+                rect,
+                color: TARGET_BOS_TEXT,
+                kind: "bos",
+                bold: false,
+                chip: false,
+                size: 14.0,
+            });
+        }
+    }
+
+    // "now ..." note near the last candle.
+    if let Some(now) = &elems.now_text {
+        if let Some(last) = bars.last() {
+            let last_idx = nf - 1.0;
+            let last_x = if n <= 1 {
+                (bar_x0 + bar_x1) / 2.0
+            } else {
+                bar_x0 + last_idx / (nf - 1.0) * (bar_x1 - bar_x0)
+            };
+            let tw = target_text_width(now, 14.0, false);
+            let h = target_line_h(14.0);
+            let y_low = y_for_price(last.low);
+            let y_high = y_for_price(last.high);
+            let desired_y = if elems.now_up {
+                (y_high - h - 16.0).min(y0 + 10.0)
+            } else {
+                (y_low + 16.0).max(y1 - h - 12.0)
+            };
+            let desired = LabelRect {
+                x: last_x - tw / 2.0,
+                y: desired_y,
+                w: tw,
+                h,
+            };
+            let slot = if n > 1 {
+                (bar_x1 - bar_x0) / (nf - 1.0)
+            } else {
+                bar_x1 - bar_x0
+            };
+            let bar_w = (slot * 0.9).max(6.0);
+            let mut obs = obstacles.clone();
+            obs.push(LabelRect {
+                x: last_x - bar_w / 2.0,
+                y: y_high.min(y_low) - 2.0,
+                w: bar_w,
+                h: (y_low - y_high).abs() + 4.0,
+            });
+            let anchor = (last_x, desired.y + h / 2.0);
+            let rect = crate::resolve_label_rect(&desired, anchor, &obs, bounds, 2.0);
+            obstacles.push(rect);
+            labels.push(PlannedLabel {
+                text: now.clone(),
+                rect,
+                color: TARGET_WHITE,
+                kind: "now",
+                bold: false,
+                chip: false,
+                size: 14.0,
+            });
+        }
+    }
+
+    Ok(TargetPlan {
+        width,
+        height,
+        x0,
+        x1,
+        y0,
+        y1,
+        bar_x0,
+        bar_x1,
+        line_end,
+        p_lo,
+        p_hi,
+        ticks,
+        day_ticks,
+        axis_label_rect,
+        plot_rect,
+        labels,
+    })
+}
+
+fn draw_target(
+    spec: &ChartSpec,
+    bars: &[Bar],
+    detected: &Detected,
+    analysis: Option<&Analysis>,
+) -> Result<Vec<u8>> {
+    let plan = plan_target(spec, bars, detected, analysis)?;
+    let (width, height) = (plan.width, plan.height);
+    let mut canvas = Canvas::new(width as i32 * SS, height as i32 * SS, TARGET_BG);
+    let (x0, x1, y0, y1) = (plan.x0, plan.x1, plan.y0, plan.y1);
+    let n = bars.len();
+    let nf = n as f64;
+    let elems = target_elements(spec, bars, detected, analysis);
+    let x_for_index = |idx: f64| -> f64 {
+        if n <= 1 {
+            (plan.bar_x0 + plan.bar_x1) / 2.0
+        } else {
+            plan.bar_x0 + idx / (nf - 1.0) * (plan.bar_x1 - plan.bar_x0)
+        }
+    };
+    let y_for_price = |price: f64| plan.y_for_price(price);
+
+    // Subtle grid: horizontal at price ticks, vertical at day starts.
+    for (tick, _) in &plan.ticks {
+        let ty = y_for_price(*tick);
+        if ty > y0 && ty < y1 {
+            canvas.fill(x0 + 1.0, ty.floor(), x1, ty.floor() + 1.0, TARGET_GRID);
+        }
+    }
+    for (idx, _) in &plan.day_ticks {
+        let tx = x_for_index(*idx as f64);
+        if tx > x0 && tx < x1 {
+            canvas.fill(tx.floor(), y0 + 1.0, tx.floor() + 1.0, y1, TARGET_GRID);
+        }
+    }
+
+    // Candles.
+    let slot = if n > 1 {
+        (plan.bar_x1 - plan.bar_x0) / (nf - 1.0)
+    } else {
+        plan.bar_x1 - plan.bar_x0
+    };
+    let body_half = (slot * 0.35).clamp(1.0, 6.0);
+    for (i, bar) in bars.iter().enumerate() {
+        let cx = x_for_index(i as f64);
+        let color = if bar.close >= bar.open { UP } else { DOWN };
+        let yh = y_for_price(bar.high);
+        let yl = y_for_price(bar.low);
+        canvas.line(cx, yh, cx, yl, color, 1.0, LineStyle::Solid);
+        let yo = y_for_price(bar.open);
+        let yc = y_for_price(bar.close);
+        let top = yo.min(yc);
+        let bot = yo.max(yc).max(top + 1.0);
+        canvas.fill(cx - body_half, top, cx + body_half, bot, color);
+    }
+
+    // Order block / supply-demand zone (translucent overlay).
+    if let Some(z) = &elems.zone {
+        let zx0 = x_for_index(z.start_idx - 0.5).max(x0);
+        let zx1 = plan.line_end.min(x1);
+        let zy_top = y_for_price(z.from_price.max(z.to_price));
+        let zy_bot = y_for_price(z.from_price.min(z.to_price));
+        if zx1 > zx0 && zy_bot > zy_top {
+            let c = if z.supply { DOWN } else { TARGET_GREEN };
+            canvas.fill_alpha(zx0, zy_top, zx1, zy_bot, c, 0.18);
+        }
+    }
+
+    // Trendline through the lower highs / higher lows, extended right.
+    if let Some(tr) = &elems.trend {
+        if tr.points.len() >= 2 {
+            let (i0, p0) = tr.points[0];
+            let (i1, p1) = tr.points[tr.points.len() - 1];
+            let ax = x_for_index(i0);
+            let ay = y_for_price(p0);
+            let bx = x_for_index(i1);
+            let by = y_for_price(p1);
+            let ex = plan.line_end;
+            let ey = if (bx - ax).abs() > f64::EPSILON {
+                ay + (by - ay) / (bx - ax) * (ex - ax)
+            } else {
+                by
+            };
+            if let Some((sx0, sy0, sx1, sy1)) =
+                clip_segment(ax, ay, ex, ey, x0, y0, x1, y1)
+            {
+                canvas.line(sx0, sy0, sx1, sy1, TARGET_TREND, 1.6, LineStyle::Dashed);
+            }
+        }
+    }
+
+    // BOS dotted white level from the broken swing to the last bar.
+    if let Some(b) = &elems.bos {
+        let ly = y_for_price(b.price);
+        if ly >= y0 && ly <= y1 {
+            let bx0 = x_for_index(b.swing_idx).clamp(x0, x1);
+            let bx1 = plan.bar_x1.clamp(x0, x1);
+            canvas.line(bx0, ly, bx1, ly, TARGET_BOS_TEXT, 1.2, LineStyle::Dotted);
+        }
+    }
+
+    // Trade levels: solid lines from near the entry bar into the right margin.
+    for tr in &elems.trades {
+        let sx = x_for_index(tr.start_idx).clamp(x0, plan.line_end);
+        let ex = plan.line_end;
+        let sy = y_for_price(tr.stop_loss);
+        let ey = y_for_price(tr.entry);
+        let ty = y_for_price(tr.take_profit);
+        canvas.line(sx, sy, ex, sy, DOWN, 1.5, LineStyle::Solid);
+        canvas.line(sx, ey, ex, ey, TARGET_ENTRY, 1.5, LineStyle::Solid);
+        canvas.line(sx, ty, ex, ty, TARGET_GREEN, 1.5, LineStyle::Solid);
+    }
+
+    // Legend box top-right with the dashed trendline sample + label.
+    if let Some(l) = plan.labels.iter().find(|l| l.kind == "legend") {
+        let box_rect = l.rect;
+        canvas.fill(
+            box_rect.x,
+            box_rect.y,
+            box_rect.x1(),
+            box_rect.y1(),
+            TARGET_LEGEND_BG,
+        );
+        canvas.fill(
+            box_rect.x,
+            box_rect.y,
+            box_rect.x1(),
+            box_rect.y + 1.0,
+            TARGET_LEGEND_BORDER,
+        );
+        canvas.fill(
+            box_rect.x,
+            box_rect.y1() - 1.0,
+            box_rect.x1(),
+            box_rect.y1(),
+            TARGET_LEGEND_BORDER,
+        );
+        canvas.fill(
+            box_rect.x,
+            box_rect.y,
+            box_rect.x + 1.0,
+            box_rect.y1(),
+            TARGET_LEGEND_BORDER,
+        );
+        canvas.fill(
+            box_rect.x1() - 1.0,
+            box_rect.y,
+            box_rect.x1(),
+            box_rect.y1(),
+            TARGET_LEGEND_BORDER,
+        );
+        let cy = box_rect.y + box_rect.h / 2.0;
+        canvas.line(
+            box_rect.x + 12.0,
+            cy,
+            box_rect.x + 32.0,
+            cy,
+            TARGET_TREND,
+            1.8,
+            LineStyle::Dashed,
+        );
+        let h = target_line_h(14.0);
+        canvas.ttf_text(
+            box_rect.x + 46.0,
+            cy - h / 2.0,
+            &l.text,
+            14.0,
+            [245, 245, 245],
+            false,
+            Align::Left,
+        );
+    }
+
+    // Planned labels on top of candles/lines (legend drawn above).
+    for l in plan.labels.iter().filter(|l| l.kind != "legend") {
+        canvas.ttf_text(
+            l.rect.x,
+            l.rect.y,
+            &l.text,
+            l.size,
+            l.color,
+            l.bold,
+            Align::Left,
+        );
+    }
+
+    // Title, centred over the plot area.
+    let symbol = if spec.symbol.trim().is_empty() {
+        "Chart"
+    } else {
+        spec.symbol.trim()
+    };
+    let title = match &spec.title {
+        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => {
+            let bias = analysis
+                .map(|a| a.bias.as_str())
+                .filter(|b| *b != "none")
+                .unwrap_or("no");
+            let method = match spec.method {
+                crate::AnalysisMethod::Smc => "SMC",
+                crate::AnalysisMethod::PriceAction => "price action",
+                crate::AnalysisMethod::SmcLite => "smc lite",
+            };
+            let date = bars
+                .last()
+                .and_then(|b| chrono::DateTime::<chrono::Utc>::from_timestamp(b.time, 0))
+                .map(|d| d.format("%d %b %Y").to_string())
+                .unwrap_or_default();
+            format!(
+                "{symbol} {} - {method} {bias} setup - {date} (cTrader demo feed)",
+                spec.timeframe.trim().to_ascii_uppercase()
+            )
+        }
+    };
+    let title_h = target_line_h(20.0);
+    let title_y = (y0 - title_h - 5.0).max(2.0);
+    canvas.ttf_text(
+        (x0 + x1) / 2.0,
+        title_y,
+        &title,
+        20.0,
+        TARGET_WHITE,
+        false,
+        Align::Center,
+    );
+
+    // Price axis on the left (3 decimals for 5-digit FX pairs).
+    for (tick, label) in &plan.ticks {
+        let ty = y_for_price(*tick);
+        if ty >= y0 && ty <= y1 {
+            let h = target_line_h(14.0);
+            canvas.ttf_text(
+                x0 - 12.0,
+                ty - h / 2.0,
+                label,
+                14.0,
+                TARGET_TEXT,
+                false,
+                Align::Right,
+            );
+        }
+    }
+
+    // Date axis at the bottom ("08 Dec", "09 Dec", ...).
+    for (idx, label) in &plan.day_ticks {
+        let tx = x_for_index(*idx as f64);
+        canvas.ttf_text(
+            tx,
+            y1 + 8.0,
+            label,
+            14.0,
+            TARGET_TEXT,
+            false,
+            Align::Center,
+        );
+    }
+
+    // Thin bordered plot frame.
+    let bx0 = x0.floor();
+    let by0 = y0.floor();
+    let bx1 = x1.floor();
+    let by1 = y1.floor();
+    canvas.fill(bx0, by0, bx1 + 1.0, by0 + 1.0, TARGET_BORDER);
+    canvas.fill(bx0, by1, bx1 + 1.0, by1 + 1.0, TARGET_BORDER);
+    canvas.fill(bx0, by0, bx0 + 1.0, by1 + 1.0, TARGET_BORDER);
+    canvas.fill(bx1, by0, bx1 + 1.0, by1 + 1.0, TARGET_BORDER);
 
     let rows = canvas.to_rgb_rows();
     encode_png(&rows, width, height)

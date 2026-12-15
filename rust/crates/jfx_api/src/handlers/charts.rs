@@ -303,13 +303,14 @@ fn parse_get_query(uri: &Uri) -> Result<ParsedRequest, Response> {
         },
     };
     let style = match get("style") {
-        None => jfx_chart::ChartStyle::Hark,
+        None => jfx_chart::ChartStyle::Target,
         Some(v) => match jfx_chart::ChartStyle::parse(&v) {
             Ok(s) => s,
             Err(e) => return Err(bad_request(e.code(), &e.to_string())),
         },
     };
     let method = match get("method") {
+        None if style == jfx_chart::ChartStyle::Target => jfx_chart::AnalysisMethod::Smc,
         None => jfx_chart::AnalysisMethod::SmcLite,
         Some(v) => match jfx_chart::AnalysisMethod::parse(&v) {
             Ok(m) => m,
