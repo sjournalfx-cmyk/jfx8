@@ -174,6 +174,9 @@ impl Upstream for MockUpstream {
         let mut fetches = self.candle_fetches.lock().unwrap();
         *fetches += 1;
         let cfg = self.config.lock().unwrap();
+        if let Some(message) = &cfg.ctrader_candles_error {
+            return Err(message.clone());
+        }
         if *fetches == 1 {
             Ok(cfg.ctrader_bars.clone())
         } else {
@@ -188,6 +191,7 @@ impl Upstream for MockUpstream {
         &self,
         _account_id: i64,
         _is_demo: bool,
+        _access_token: &str,
     ) -> Result<Vec<Value>, String> {
         Ok(self.config.lock().unwrap().ctrader_symbols.clone())
     }

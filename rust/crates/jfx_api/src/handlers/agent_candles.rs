@@ -1,11 +1,12 @@
 //! `GET /api/ctrader/candles` — agent live candles (`api/_lib/candlesHandler.ts`).
 //!
 //! HTTP/auth/validation/audit are ported. The broker WebSocket session
-//! (`ctraderSession`) is the Phase 2b seam behind
-//! [`crate::upstream::Upstream::ctrader_candles`]; [`crate::upstream::Upstream::ctrader_symbols`]
-//! supplies symbol resolution. The original empty-bars retry dereferenced a
-//! closed session (`session = null` then `session.send`) — the Rust port
-//! keeps one bounded retry through the trait instead (see report).
+//! (`ctraderSession`) lives behind [`crate::upstream::Upstream::ctrader_candles`]
+//! (production: [`crate::ctrader_live`], same session code as the harvester);
+//! [`crate::upstream::Upstream::ctrader_symbols`] supplies symbol resolution.
+//! The original empty-bars retry dereferenced a closed session
+//! (`session = null` then `session.send`) — the Rust port keeps one bounded
+//! retry through the trait instead (see report).
 
 use std::collections::BTreeMap;
 
@@ -39,6 +40,7 @@ pub async fn agent_candles(
     let raw_key = extract_raw_key(&header_pairs(&headers));
     let mut key_id: Option<String> = None;
     let authenticated_user_id: Option<String>;
+    let access_token: String;
     let default_account_id: i64;
     let default_is_demo: bool;
 
@@ -58,6 +60,7 @@ pub async fn agent_candles(
             let user_id = session_auth.user_id.unwrap_or_default();
             match state.upstream.load_ctrader_connection(&user_id).await {
                 Ok(Some(connected)) => {
+                    access_token = connected.access_token;
                     default_account_id = connected.default_account_id;
                     default_is_demo = connected.default_is_demo;
                     authenticated_user_id = Some(user_id);
@@ -107,6 +110,7 @@ pub async fn agent_candles(
             .await
         {
             Ok(Some(connected)) => {
+                access_token = connected.access_token;
                 default_account_id = connected.default_account_id;
                 default_is_demo = connected.default_is_demo;
             }
@@ -178,8 +182,12 @@ pub async fn agent_candles(
         default_is_demo,
     );
 
-    // Resolve the account + symbol through the Phase 2b broker seam.
-    let symbols_raw = match state.upstream.ctrader_symbols(account_id, is_demo).await {
+    // Resolve the account + symbol through the broker session.
+    let symbols_raw = match state
+        .upstream
+        .ctrader_symbols(account_id, is_demo, &access_token)
+        .await
+    {
         Ok(symbols) => symbols,
         Err(message) => {
             audit(
@@ -274,6 +282,7 @@ pub async fn agent_candles(
     };
 
     let request = CtraderCandlesRequest {
+        access_token,
         account_id,
         symbol_id: resolved.symbol_id,
         symbol_name: resolved.symbol_name.clone(),

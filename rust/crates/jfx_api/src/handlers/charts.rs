@@ -446,7 +446,7 @@ async fn load_bars(
         .unwrap_or(connected.default_account_id);
     let symbols_raw = state
         .upstream
-        .ctrader_symbols(account_id, is_demo)
+        .ctrader_symbols(account_id, is_demo, &connected.access_token)
         .await
         .map_err(|message| {
             json_response(
@@ -493,6 +493,7 @@ async fn load_bars(
         }
     };
     let request = CtraderCandlesRequest {
+        access_token: connected.access_token,
         account_id,
         symbol_id: resolved.symbol_id,
         symbol_name: resolved.symbol_name,

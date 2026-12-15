@@ -206,6 +206,40 @@ async fn agent_candles_empty_retry_succeeds_once() {
 }
 
 #[tokio::test]
+async fn agent_candles_broker_error_is_json_not_panic() {
+    let mut cfg = MockConfig::default();
+    cfg.api_key_row = Some(ApiKeyRow {
+        id: "key-1".to_string(),
+        user_id: "user-1".to_string(),
+        scopes: vec!["trades:read".to_string()],
+        expires_at: None,
+        status: Some("active".to_string()),
+        revoked_at: None,
+    });
+    cfg.ctrader_candles_error = Some("ACCESS_DENIED".to_string());
+    let resp = app_with(cfg)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/ctrader/candles?symbol=EURUSD&timeframe=H1")
+                .header("x-api-key", PAT)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let body = body_json(resp).await;
+    assert_eq!(body["error"], "ACCESS_DENIED");
+}
+
+#[tokio::test]
 async fn logout_expires_cookie_and_deletes_token() {
     let resp = app_with(MockConfig::default())
         .oneshot(auth_request(Method::POST, "/api/ctrader/logout", None))

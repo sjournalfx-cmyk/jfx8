@@ -13,7 +13,7 @@
 //! * `/api/ctrader/callback` — OAuth redirect → SPA root / native deep link
 //! * `POST /api/nvidia` (+ `{zen:true}` Zen mode) — authenticated AI proxy
 //! * `POST /api/transcribe` — authenticated Whisper proxy
-//! * `GET /api/ctrader/candles` — agent live candles (broker WS is Phase 2b)
+//! * `GET /api/ctrader/candles` — agent live candles over the real broker WS
 //! * `POST /api/ctrader/logout` — cookie expiry + token-row delete
 //! * `GET /api/ctrader/exchange` — OAuth code → token pair (Phase 2b)
 //! * `POST /api/ctrader/refresh` — lease-guarded token refresh (Phase 2b)
@@ -52,6 +52,7 @@ pub mod ctrader;
 pub mod ctrader_account_map;
 pub mod ctrader_broker;
 pub mod ctrader_harvester;
+pub mod ctrader_live;
 pub mod ctrader_pt;
 pub mod ctrader_store;
 pub mod ctrader_store_persist;

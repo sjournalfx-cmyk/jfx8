@@ -862,3 +862,56 @@ expects GBPUSD `Some(true)` as well.
 Verification: `cargo test --workspace` passes (workspace suites incl.
 `jfx_api` lib 39 + `routes_a` 10, `jfx_chart` lib 21 + integration 22) and
 `cargo clippy --workspace -- -D warnings` passes clean.
+
+## Live candles wired
+
+The Rust `ReqwestUpstream` no longer stubs the live candle path. A new
+`ctrader_live` module reuses the harvester/WS building blocks so
+`GET /api/ctrader/candles` and chart rendering without inline `bars` read
+the caller's own broker account:
+
+- **Connection** — `load_ctrader_connection` now resolves the user's grant
+  through the existing lease-guarded `load_user_ctrader_access_token`
+  (cached access token served while valid; a mint takes the 30s lease,
+  persists the rotated pair, and releases it). When the stored default
+  account id is missing it lists accounts by token and picks a same-host
+  account, so `agent_candles` always receives a real `accountId`.
+- **Symbols** — opens an account-authenticated session (2100/2102), sends
+  `SYMBOLS_LIST_REQ` (2114), and returns `{symbolId, symbolName, digits}`;
+  `ctrader_symbols` now takes the resolved access token.
+- **Candles** — `CtraderCandlesRequest` carries the access token; the
+  request opens the real WS session and calls the harvester's
+  `fetch_trendbars` (2137) + `decode_trendbars`, which uses the fixed
+  `1/100000` scale and rounds to `digits` only afterwards. USDJPY H1 raw
+  `16180500` → `161.805` (not the TS `16180.5`), EURUSD raw `107616` →
+  `1.07616`, XAUUSD → `3720.05`. Charts (`load_bars`) and the candles
+  handler share this exact path, including the bounded empty-bars retry.
+- **Timeouts/errors** — session open is bounded (25s), sends (30s), token
+  mint and persistence (25s); broker `ERROR_RES` becomes a normal `Err`
+  surfaced as the TS-shaped JSON error (`{error: …}`), never a panic.
+- **Entrypoint** — `ReqwestUpstream::new` defaults its cTrader OAuth
+  credentials from `CTRADER_CLIENT_ID` / `CTRADER_CLIENT_SECRET` (with
+  `with_ctrader`/`with_broker` overrides), so the existing Vercel
+  `api/rs.rs` entrypoint needs no change. No TS `api/` file, workflow,
+  secret, `vercel.json`, or Supabase schema was touched, and no order
+  calls were added; every test uses `MockUpstream`/`MockCtraderBroker`.
+- **Docs** — `rust/LIVE-TEST.md` adds copy-paste curl checks for a Vercel
+  preview using an `X-API-Key` (placeholders only, no key values).
+
+New tests (all mock broker/session, no network): 7 in
+`ctrader_live` (`usdjpy_digits3_decodes_fixed_scale_to_161_805`,
+`eurusd_digits5_decodes_raw_107616_to_1_07616`,
+`xauusd_digits2_decodes_to_3720_05`,
+`symbols_returns_ids_names_and_digits`,
+`load_connection_resolves_missing_default_account`,
+`load_connection_returns_none_without_grant`,
+`broker_error_is_clear_err_not_panic`) plus the route test
+`agent_candles_broker_error_is_json_not_panic`. The existing
+`agent_candles_empty_retry_succeeds_once` continues to cover the retry.
+
+Verification: `cargo test --workspace` passes — `jfx_api` lib **46**
+(including the 7 new), `parity` 7, `routes_a` 10, `routes_b` **6**,
+`routes_charts` 10, `routes_ctrader` 10, `routes_trade` 7,
+`routes_trade_actions` 4, doc-tests 1; `jfx_chart` lib 21 + integration
+22; other crates unchanged. `cargo clippy --workspace -- -D warnings`
+passes clean.

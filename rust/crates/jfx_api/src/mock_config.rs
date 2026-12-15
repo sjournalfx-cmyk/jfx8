@@ -36,6 +36,8 @@ pub struct MockConfig {
     pub ctrader_bars: Vec<Bar>,
     /// Bars returned on the *second* fetch (retry path test).
     pub ctrader_bars_retry: Option<Vec<Bar>>,
+    /// Error returned by `ctrader_candles` (broker ERROR_RES path).
+    pub ctrader_candles_error: Option<String>,
     /// Harvest tick outcome.
     pub harvest_outcome: HarvestOutcome,
     /// Error message for `harvest_tick`.
@@ -123,6 +125,7 @@ impl Default for MockConfig {
                 close: 1.085,
             }],
             ctrader_bars_retry: None,
+            ctrader_candles_error: None,
             harvest_outcome: HarvestOutcome {
                 processed: 3,
                 remaining: 40,

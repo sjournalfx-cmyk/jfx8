@@ -55,6 +55,8 @@ pub struct ConnectedAccount {
 /// Arguments for a broker trendbar fetch (Phase 2b WS seam).
 #[derive(Debug, Clone)]
 pub struct CtraderCandlesRequest {
+    /// Access token for the account-authenticated broker session.
+    pub access_token: String,
     /// Account to read from.
     pub account_id: i64,
     /// Broker symbol id.
@@ -165,17 +167,23 @@ pub trait Upstream: Send + Sync {
         body: Vec<u8>,
     ) -> Result<UpstreamResponse, String>;
 
-    /// Load the caller's connected cTrader grant (DB-stored, Phase 2b minting).
+    /// Load the caller's connected cTrader grant, including a resolved
+    /// access token and default account (DB-stored, lease-guarded minting).
     async fn load_ctrader_connection(
         &self,
         user_id: &str,
     ) -> Result<Option<ConnectedAccount>, String>;
 
-    /// Broker trendbar fetch for the agent-candles route (Phase 2b WS seam).
+    /// Broker trendbar fetch for the agent-candles route (real WS session).
     async fn ctrader_candles(&self, req: &CtraderCandlesRequest) -> Result<Vec<Bar>, String>;
 
-    /// Symbols on the account for agent-candles resolution (Phase 2b seam).
-    async fn ctrader_symbols(&self, account_id: i64, is_demo: bool) -> Result<Vec<Value>, String>;
+    /// Symbols on the account for agent-candles resolution (real WS session).
+    async fn ctrader_symbols(
+        &self,
+        account_id: i64,
+        is_demo: bool,
+        access_token: &str,
+    ) -> Result<Vec<Value>, String>;
 
     /// One bounded harvest tick: overlap guard → claim → fetch → store.
     async fn harvest_tick(&self) -> Result<HarvestOutcome, String>;

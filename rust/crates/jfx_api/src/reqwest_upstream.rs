@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::apikeys::ApiKeyRow;
+use crate::ctrader_broker::{ReqwestCtraderBroker, SharedCtraderBroker};
 use crate::harvest::Bar;
 use crate::ratelimit::RpcRateLimit;
 use crate::upstream::{
@@ -12,16 +13,30 @@ use crate::upstream::{
 };
 
 /// `reqwest`-backed production upstream.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReqwestUpstream {
     pub(crate) client: reqwest::Client,
     pub(crate) supabase_url: String,
     pub(crate) anon_key: String,
     pub(crate) service_key: String,
+    pub(crate) ctrader_client_id: String,
+    pub(crate) ctrader_client_secret: String,
+    pub(crate) broker: SharedCtraderBroker,
+}
+
+fn env_trim(name: &str) -> String {
+    std::env::var(name)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
 }
 
 impl ReqwestUpstream {
     /// Build with the given Supabase coordinates (from [`crate::config::Config`]).
+    ///
+    /// The cTrader OAuth credentials default to `CTRADER_CLIENT_ID` /
+    /// `CTRADER_CLIENT_SECRET` so entrypoints that construct this directly
+    /// (the Vercel function in `api/rs.rs`) get live candles without extra
+    /// wiring; [`Self::with_ctrader`] overrides them explicitly.
     #[must_use]
     pub fn new(supabase_url: &str, anon_key: &str, service_key: &str) -> Self {
         Self {
@@ -29,7 +44,25 @@ impl ReqwestUpstream {
             supabase_url: supabase_url.trim_end_matches('/').to_string(),
             anon_key: anon_key.to_string(),
             service_key: service_key.to_string(),
+            ctrader_client_id: env_trim("CTRADER_CLIENT_ID"),
+            ctrader_client_secret: env_trim("CTRADER_CLIENT_SECRET"),
+            broker: std::sync::Arc::new(ReqwestCtraderBroker::new()),
         }
+    }
+
+    /// Attach the cTrader OAuth credentials used by live candles/symbols.
+    #[must_use]
+    pub fn with_ctrader(mut self, client_id: &str, client_secret: &str) -> Self {
+        self.ctrader_client_id = client_id.trim().to_string();
+        self.ctrader_client_secret = client_secret.trim().to_string();
+        self
+    }
+
+    /// Inject a broker implementation (tests use `MockCtraderBroker`).
+    #[must_use]
+    pub fn with_broker(mut self, broker: SharedCtraderBroker) -> Self {
+        self.broker = broker;
+        self
     }
 }
 
@@ -255,24 +288,41 @@ impl Upstream for ReqwestUpstream {
         &self,
         user_id: &str,
     ) -> Result<Option<ConnectedAccount>, String> {
-        // Phase 2b seam: in production this reads `user_ctrader_tokens` and
-        // mints/rotates a fresh access token (single-use grant chain). The
-        // reqwest implementation currently surfaces "not connected" until
-        // the WS broker work lands; tests inject a mock instead.
-        let _ = user_id;
-        Ok(None)
+        crate::ctrader_live::load_connection(
+            self,
+            &*self.broker,
+            &self.ctrader_client_id,
+            &self.ctrader_client_secret,
+            user_id,
+        )
+        .await
     }
 
-    async fn ctrader_candles(&self, _req: &CtraderCandlesRequest) -> Result<Vec<Bar>, String> {
-        Err("ctrader broker session is Phase 2b (not wired in this build)".to_string())
+    async fn ctrader_candles(&self, req: &CtraderCandlesRequest) -> Result<Vec<Bar>, String> {
+        crate::ctrader_live::candles(
+            &*self.broker,
+            &self.ctrader_client_id,
+            &self.ctrader_client_secret,
+            req,
+        )
+        .await
     }
 
     async fn ctrader_symbols(
         &self,
-        _account_id: i64,
-        _is_demo: bool,
+        account_id: i64,
+        is_demo: bool,
+        access_token: &str,
     ) -> Result<Vec<Value>, String> {
-        Err("ctrader broker session is Phase 2b (not wired in this build)".to_string())
+        crate::ctrader_live::symbols(
+            &*self.broker,
+            &self.ctrader_client_id,
+            &self.ctrader_client_secret,
+            account_id,
+            is_demo,
+            access_token,
+        )
+        .await
     }
 
     async fn harvest_tick(&self) -> Result<HarvestOutcome, String> {
