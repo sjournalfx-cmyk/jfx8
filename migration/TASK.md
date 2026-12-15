@@ -1,31 +1,15 @@
-# Task: Recreate the chart look to match TARGET-GBPUSD-smc.png
+# Task: Fix target-style render so it truly matches TARGET-GBPUSD-smc.png
 
-Branch: `rust-migration`. Only touch `rust/crates/jfx_chart` (+ tests, CLI, font data), `rust/crates/jfx_api` chart handler/tests, `docs/CHARTS-API.md`, `migration/`. Nothing else (no workflows, secrets, vercel.json, trade endpoints). Analysis only, never place orders.
+Branch: `rust-migration`. Same scope rules as before (only jfx_chart, jfx_api chart handler/tests, docs/CHARTS-API.md, migration/). Analysis only.
 
-## Target
-`migration/charts/reference/TARGET-GBPUSD-smc.png` is the exact look the user wants. Add a new style `"style": "target"` and make it the **default** (keep `hark` and `classic` selectable). Match it closely:
-- Dark background (#0f1115-ish), subtle grid, thin bordered plot area.
-- Proportional sans font (like DejaVu Sans; embed a TTF, OFL/permissive license only), NOT the spaced monospace look. Centered title on top, normal letter spacing.
-- Price axis on the **left**, 3 decimals for 5-digit pairs (1.305, 1.300…); date axis at bottom with day labels ("08 Dec", "09 Dec"…), gaps (weekends) compressed.
-- Green/red candles (teal #26a69a, red #ef5350) with thin wicks.
-- Bearish/bullish trendline: dashed yellow/orange (#ffc107), drawn through the lower highs (or higher lows) and **extended into the future** to the right.
-- "LH"/"HL" labels in bold amber above/below each swing used.
-- Order block / supply zone: translucent red rectangle (green for demand) from the OB candle extending right, with a label inside "H1 supply / OB 1.2905-1.2923".
-- BOS: dotted white horizontal line at the broken level with text above "BOS: broke 11 Dec low 1.28972".
-- Trade levels as solid horizontal lines starting near the entry bar and running into a right margin, with BOLD UPPERCASE colored text at the right end: "STOP LOSS 1.29320" (red), "SELL LIMIT 1.29050" / "BUY LIMIT …" (blue #42a5f5), "TAKE PROFIT 1.28550" (green). No boxes/chips, no shaded risk/reward area.
-- Legend box top-right with the trendline entry ("Bearish trendline (lower highs)").
-- Small white "now <last close> (new low <x>)" note near the last candle (use new high for uptrends).
-- Empty right margin ~25% of the width for the projected trendline and level labels.
-- Keep no-overlap: labels must not touch each other or candles' last bar region text; nudge if needed.
-- No legend panel/numbered markers under the chart.
+Compare `migration/charts/target-GBPUSD.png` and `target-EURUSD.png` with `migration/charts/reference/TARGET-GBPUSD-smc.png`. Fix:
 
-## Detection
-Use the existing SMC detector (`method: smc` default for this style) to pick swings, trendline, OB, BOS and trade; text comes from the analysis. Reasons stay in the JSON `analysis`.
+1. **OB zone too thin.** GBPUSD OB is a 1-pip hairline (1.29158-1.29169), EURUSD 1.5 pips. The OB is the full range of the last opposite candle (wick high to body low for supply, wick low to body high for demand) and must be ≥ 0.25×ATR(14) tall; if the single candle is smaller, merge consecutive same-colour candles of that base. Draw as a visible translucent box (like the target, ~15-20 pips on GBPUSD) with the label **inside** the box.
+2. **GBPUSD has no trade levels.** The style must always draw a plan when bias exists: entry (SELL/BUY LIMIT) at the OB edge, SL beyond OB + buffer, TP at the next opposite swing/liquidity or 1:2 minimum, whichever is further. Only skip if no OB exists; say so in the report.
+3. **Trendline must stay inside the plot.** Clip it to the plot rect; it should end in the right margin (like the target), not run off the bottom past the axis. Pick the trendline through the two/three most significant lower highs that the price respected (the target uses the major swing highs from 09 Dec → 11 Dec → 14 Dec), not the last tiny swings.
+4. **Right margin.** Reserve ~20% empty space on the right after the last candle; level lines start at the entry/OB bar and run into the margin; UPPERCASE labels sit at the right end, right-aligned, never overlapping each other (stack with ≥ 14 px spacing, nudging the label only, not the line).
+5. **No overlaps:** OB label, BOS label, "now …" note, LH labels and level labels must not touch each other or the trendline text. "now …" note sits just below/right of the last candle inside the plot.
+6. Y-axis: pad so all levels (SL, TP) and the trendline end are visible with ≥ 5% headroom.
+7. Date axis: drop the stray "04 Dec" label crowding "07 Dec"; one label per day, evenly spaced, no overlap.
 
-## Test (2 images)
-- Render `migration/charts/live-GBPUSD.json` (sell or whatever the detector finds) → `migration/charts/target-GBPUSD.png`
-- Render `migration/charts/live-EURUSD.json` → `migration/charts/target-EURUSD.png`
-- Size 1540x825. Open both next to the TARGET image and iterate until they look like the same chart family. `git add -f` both.
-- Tests: default style is `target`; trend line extends past last bar; trade labels are uppercase and right-aligned in the margin; no-overlap test passes for both.
-- `cargo test --workspace` and `cargo clippy --workspace -- -D warnings` in `rust/` pass.
-- Append "Target style" to `migration/CHARTS-REPORT.md` with test summary and what the detector found for each pair.
+Re-render both PNGs (1540x825) from `live-GBPUSD.json` and `live-EURUSD.json`, open them next to the target, iterate until they look the same family. `git add -f`. Tests: OB height ≥ 0.25×ATR, trendline clipped inside plot, level labels non-overlapping. `cargo test --workspace` + `cargo clippy --workspace -- -D warnings` pass. Append "Target style fix" to `migration/CHARTS-REPORT.md` with the levels found for each pair.
