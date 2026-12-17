@@ -1,0 +1,55 @@
+{
+ "symbol": "XAUUSD",
+ "timeframe": "H1",
+ "title": "XAUUSD H1 - uptrend structure (sample)",
+ "auto": true,
+ "annotations": [
+  {
+   "type": "trade",
+   "side": "buy",
+   "entry": 2758.0,
+   "stopLoss": 2718.0,
+   "takeProfit": 2838.0,
+   "time": 1736193600
+  },
+  {
+   "type": "hline",
+   "price": 2704.0,
+   "label": "HL demand",
+   "color": "#22c55e",
+   "style": "dashed"
+  },
+  {
+   "type": "zone",
+   "fromPrice": 2748.0,
+   "toPrice": 2762.0,
+   "fromTime": 1735905600,
+   "toTime": 1735995600,
+   "label": "Breakout zone",
+   "color": "green",
+   "opacity": 0.14
+  },
+  {
+   "type": "marker",
+   "time": 1736121600,
+   "price": 2783.5,
+   "text": "HH"
+  },
+  {
+   "type": "trendline",
+   "points": [
+    {
+     "time": 1735851600,
+     "price": 2666.5
+    },
+    {
+     "time": 1736031600,
+     "price": 2702.5
+    }
+   ],
+   "extend": true,
+   "color": "#a78bfa",
+   "label": "Support TL"
+  }
+ ]
+}

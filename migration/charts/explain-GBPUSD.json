@@ -1,0 +1,100 @@
+{
+  "method": "price_action",
+  "bias": "sell",
+  "bias_reason": "Sell bias: lower-highs tail LH 1.29273 (13 Dec 22:00), LH 1.29230 (14 Dec 05:00), LH 1.28912 (14 Dec 14:00) with lows LL 1.28972 (11 Dec 04:00), HL 1.29001 (11 Dec 17:00), HL 1.29051 (14 Dec 02:00), then the last HL 1.29051 (14 Dec 02:00) was broken by the close 1.28913 (14 Dec 07:00)",
+  "objects": [
+    {
+      "id": 1,
+      "kind": "trendline",
+      "prices": [
+        1.2923,
+        1.28912
+      ],
+      "bar_times": [
+        1797224400,
+        1797256800
+      ],
+      "reason": "Trendline joins swing highs 1.29230 (14 Dec 05:00) and 1.28912 (14 Dec 14:00); unconfirmed: only these two swing touches, no third touch on the line; no violations after the second point",
+      "short_reason": "Trendline joins swing highs 1.29230 (14 Dec 05:00) and 1.28912 (14 Dec..."
+    },
+    {
+      "id": 2,
+      "kind": "resistance",
+      "prices": [
+        1.29273
+      ],
+      "bar_times": [
+        1796940000,
+        1797199200,
+        1797224400
+      ],
+      "reason": "Resistance 1.29273 from 3 reactions: 1.29293 (10 Dec 22:00), 1.29273 (13 Dec 22:00), 1.29230 (14 Dec 05:00)",
+      "short_reason": "Resistance 1.29273 from 3 reactions: 1.29293 (10 Dec 22:00), 1.29273 (13 Dec..."
+    },
+    {
+      "id": 3,
+      "kind": "support",
+      "prices": [
+        1.29001
+      ],
+      "bar_times": [
+        1796936400,
+        1796961600,
+        1797008400
+      ],
+      "reason": "Support 1.29001 from 3 reactions: 1.29018 (10 Dec 21:00), 1.28972 (11 Dec 04:00), 1.29001 (11 Dec 17:00) - already broken by the last close 1.28503 (14 Dec 18:00) (now overhead resistance)",
+      "short_reason": "Support 1.29001 from 3 reactions: 1.29018 (10 Dec 21:00), 1.28972 (11 Dec..."
+    },
+    {
+      "id": 4,
+      "kind": "swing_high",
+      "prices": [
+        1.2923
+      ],
+      "bar_times": [
+        1797224400
+      ],
+      "reason": "LH 1.29230 (14 Dec 05:00) fractal swing high (lookback 3) proving the trend side",
+      "short_reason": "LH 1.29230 (14 Dec 05:00) fractal swing high (lookback 3) proving the trend side"
+    },
+    {
+      "id": 5,
+      "kind": "swing_high",
+      "prices": [
+        1.28912
+      ],
+      "bar_times": [
+        1797256800
+      ],
+      "reason": "LH 1.28912 (14 Dec 14:00) fractal swing high (lookback 3) proving the trend side",
+      "short_reason": "LH 1.28912 (14 Dec 14:00) fractal swing high (lookback 3) proving the trend side"
+    },
+    {
+      "id": 6,
+      "kind": "swing_low",
+      "prices": [
+        1.29051
+      ],
+      "bar_times": [
+        1797213600
+      ],
+      "reason": "HL swing low 1.29051 (14 Dec 02:00) broken by close 1.28913 (14 Dec 07:00) - the break that resumes the downtrend",
+      "short_reason": "HL swing low 1.29051 (14 Dec 02:00) broken by close 1.28913 (14 Dec 07:00) -..."
+    },
+    {
+      "id": 7,
+      "kind": "trigger",
+      "prices": [
+        1.28912
+      ],
+      "bar_times": [
+        1797256800
+      ],
+      "reason": "bearish engulfing at trendline 1.28912: bar 14 Dec 14:00 (open 1.28826 high 1.28912 low 1.28607 close 1.28655)",
+      "short_reason": "bearish engulfing at trendline 1.28912: bar 14 Dec 14:00 (open 1.28826 high..."
+    }
+  ],
+  "trade": null,
+  "no_trade_reason": "No trade: no support level below the trigger close 1.28655 (14 Dec 14:00) to target (nearest support is at/above entry), so RR cannot reach 1.5",
+  "invalidation": "Sell bias invalidated by a close above resistance 1.29273 (last reaction 14 Dec 05:00); last close 1.28503 (14 Dec 18:00)"
+}

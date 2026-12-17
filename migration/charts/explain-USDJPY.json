@@ -1,0 +1,100 @@
+{
+  "method": "smc",
+  "bias": "buy",
+  "bias_reason": "BOS up: bar 14 Dec 05:00 closed 161.575 through high swing 161.503 (14 Dec 01:00) - continuation: the prior break was also up (11 Dec 16:00), so this is a BOS, not a reversal",
+  "objects": [
+    {
+      "id": 1,
+      "kind": "bos",
+      "prices": [
+        161.503
+      ],
+      "bar_times": [
+        1797210000,
+        1797224400
+      ],
+      "reason": "BOS: close 161.575 (14 Dec 05:00) broke the high swing 161.503 (14 Dec 01:00) - continuation: the prior break was also up (11 Dec 16:00), so this is a BOS, not a reversal",
+      "short_reason": "BOS: close 161.575 (14 Dec 05:00) broke the high swing 161.503 (14 Dec..."
+    },
+    {
+      "id": 2,
+      "kind": "order_block",
+      "prices": [
+        161.352,
+        161.405
+      ],
+      "bar_times": [
+        1797220800
+      ],
+      "reason": "Bullish (demand) order block = last down candle before the up impulse: bar 14 Dec 04:00 (open 161.411 high 161.455 low 161.352 close 161.405) gives zone 161.352..161.405 (body-to-wick). The leg left a bullish FVG 161.455..161.539 (bars 161.455 (14 Dec 04:00), 161.575 (14 Dec 05:00), 161.539 (14 Dec 06:00)) (still unfilled). Unmitigated: no bar after the break closed beyond the far edge 161.352.",
+      "short_reason": "Bullish (demand) order block = last down candle before the up impulse: bar..."
+    },
+    {
+      "id": 3,
+      "kind": "fvg",
+      "prices": [
+        161.455,
+        161.539
+      ],
+      "bar_times": [
+        1797220800,
+        1797228000
+      ],
+      "reason": "bullish FVG 161.455..161.539 from bars 161.455 (14 Dec 04:00), 161.575 (14 Dec 05:00), 161.539 (14 Dec 06:00); unfilled at the last bar",
+      "short_reason": "bullish FVG 161.455..161.539 from bars 161.455 (14 Dec 04:00), 161.575 (14..."
+    },
+    {
+      "id": 4,
+      "kind": "liquidity",
+      "prices": [
+        161.715
+      ],
+      "bar_times": [
+        1796914800,
+        1796961600
+      ],
+      "reason": "Equal highs 161.721 (10 Dec 15:00) and 161.709 (11 Dec 04:00) (1.2 pips apart) - resting buy-side liquidity; taken out by the close 161.795 (14 Dec 08:00)",
+      "short_reason": "Equal highs 161.721 (10 Dec 15:00) and 161.709 (11 Dec 04:00) (1.2 pips..."
+    },
+    {
+      "id": 5,
+      "kind": "premium_discount",
+      "prices": [
+        161.331,
+        161.589
+      ],
+      "bar_times": [
+        1797213600,
+        1797224400
+      ],
+      "reason": "Entry 161.405 sits at 29% of the dealing range 161.331..161.589 (origin swing low 161.331 (14 Dec 02:00); dealing range 161.331..161.589 to the break-bar extreme 161.589 (14 Dec 05:00)): the right side of the range - buys only in the discount",
+      "short_reason": "Entry 161.405 sits at 29% of the dealing range 161.331..161.589 (origin..."
+    },
+    {
+      "id": 6,
+      "kind": "trade",
+      "prices": [
+        161.405,
+        161.332,
+        161.953
+      ],
+      "bar_times": [
+        1797220800,
+        1797271200
+      ],
+      "reason": "buy plan from the bos OB (block bar 14 Dec 04:00): entry 161.405 SL 161.332 TP 161.953 = 1:7.51R as of 14 Dec 18:00",
+      "short_reason": "buy plan from the bos OB (block bar 14 Dec 04:00): entry 161.405 SL 161.332..."
+    }
+  ],
+  "trade": {
+    "side": "buy",
+    "entry": 161.405,
+    "stop_loss": 161.332,
+    "take_profit": 161.953,
+    "rr": 7.506849315067747,
+    "entry_reason": "Entry at the near edge 161.405 of the bullish order block formed by bar 14 Dec 04:00 (zone 161.352..161.405); a pullback into the block fills here",
+    "sl_reason": "SL 161.332 sits beyond the OB far edge 161.352 from bar 14 Dec 04:00 (2 pips buffer); a close beyond it mitigates/invalidates the block",
+    "tp_reason": "TP 161.953 is the nearest unbroken opposite high swing 161.953 (14 Dec 16:00) - the opposing liquidity target for this leg"
+  },
+  "invalidation": "Buy bias invalidated by a close beyond the OB far edge 161.352 (block bar 14 Dec 04:00); last close 161.793 (14 Dec 18:00)"
+}

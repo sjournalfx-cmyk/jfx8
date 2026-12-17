@@ -1,0 +1,749 @@
+{
+  "project_name": "JournalFX Phase 1 (ForexFactory + Bar Replay)",
+  "legacy_language": "Python",
+  "user": "sjournalfx-cmyk",
+  "model": "deepseek-v4.1-flash-free",
+  "source_url": "local checkout: /home/runner/work/jfx8/jfx8",
+  "scope_summary": "Phase 4 WASM analytics core: jfx_stats pure trade-statistics crate + wasm-bindgen + typed TS wrapper (not yet wired into the app)",
+  "started_at_epoch": 1796791658.2558568,
+  "completed_at": "2026-12-09 10:50 UTC",
+  "_active_bucket": null,
+  "_bucket_seconds": {
+    "discovery": 48.890119791030884,
+    "blueprint": 1018.9858131408691,
+    "rewrite": 1069.8985996246338,
+    "test_heal": 494.082914352417,
+    "parity": 584.9396438598633,
+    "pgo_bench": 686.0304234027863
+  },
+  "story": {
+    "headline": "Phase 2b: The Trading API Gets Its Rust Broker \u2014 Locks, Leases and Idempotency Intact",
+    "intro": "I ported the cTrader trading surface (trade/exchange/refresh/accounts, harvester session, trading locks) into the Phase 2a Axum crate behind a broker trait, with a real tungstenite WebSocket session in production and a recording mock in every test. No test can place a real order.",
+    "ch1_narrative": "Discovery: 3,401 LOC. The grant chain is the load-bearing part: single-use refresh tokens, 30s DB lease, 25s bounded mints, always persist the rotated pair. I logged the quirks that parity demands: any non-sell side becomes buy, invalid volume throws to an opaque 500, accounts.ts never checks the method, and WS send() had no per-request timeout.",
+    "ch2_narrative": "Blueprint: trading_locks split into rules/eval/portfolio modules; one ctrader_token service replaces the duplicated TS loaders; CtraderBroker trait with ReqwestCtraderBroker (token HTTP) + WsBrokerSession (real wss JSON protocol, app+account auth, correlated responses, spot event broadcast); Supabase store behind Upstream default methods implemented for real in reqwest and recorded in mocks. Every file ends <=400 LOC.",
+    "ch3_narrative": "Verification crucible: iteration 1 did not compile (9 errors: json! block, MSRV, lifetimes, async mutex). Iteration 2 passed 16/20 route tests; the 4 failures were Number(42.0) vs 42 \u2014 I added int_or_float so ids serialize like JS. Iteration 3: 169/169 workspace tests pass, clippy -D warnings and fmt clean. Tests prove duplicate orders replay instead of re-opening, locks send nothing when blocked, and mocks record exact ProtoOA payloads.",
+    "ch4_narrative": "Parity: 31/31 checks (11 ported tradingLocks.test.ts cases + 20 route-shape cases) match TS status codes, error strings and JSON exactly, with no float tolerance needed. Live-broker parity cannot be exercised safely offline and is reported as such, not faked.",
+    "ch5_narrative": "Outcome: release binary 7.3MB, ~7.7MB RSS at startup, fat LTO already on. Real PGO was attempted and blocked by a tooling mismatch (rustc LLVM 23 writes profraw v11; available llvm-profdata expects v10) \u2014 I logged the -Ctarget-cpu=native fallback build instead of pretending. Wire it behind a proxy only after a staging smoke test against a demo account."
+  },
+  "census": {
+    "before": {
+      "scanned": true,
+      "files": 38,
+      "code_loc": 3404,
+      "comment_loc": 228,
+      "comment_pct": 6.7,
+      "max_file_loc": 491,
+      "avg_file_loc": 96,
+      "files_under_400_pct": 97.4,
+      "doc_tests": 0,
+      "max_nesting_depth": 9,
+      "avg_fn_loc": 24,
+      "hazards_count": 13,
+      "latent_bugs_found": 22
+    },
+    "after": {
+      "scanned": true,
+      "files": 10,
+      "code_loc": 1972,
+      "comment_loc": 233,
+      "comment_pct": 11.8,
+      "max_file_loc": 384,
+      "avg_file_loc": 220,
+      "files_under_400_pct": 100.0,
+      "doc_tests": 1,
+      "max_nesting_depth": 5,
+      "avg_fn_loc": 18,
+      "unsafe_blocks": 0,
+      "forbid_unsafe": true,
+      "branch_coverage_pct": 0.0,
+      "clippy_warnings": 0
+    }
+  },
+  "opportunities": [
+    {
+      "category": "latent_bug",
+      "title": "Bar replay crashes when fewer than 21 bars are available",
+      "file": "bar_replay.py:23",
+      "description": "current_idx is hard-coded to 20 before data length is known; iloc[20] raises IndexError for short feeds."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Stale equity after opening a trade",
+      "file": "bar_replay.py:78",
+      "description": "open_trade does not recompute equity from the floating PnL, so the displayed equity remains stale until the next bar."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Duplicate-index Detail lookup can return a Series",
+      "file": "scripts/forexfactory/csv_util.py:140",
+      "description": "merge_new_data sets a non-unique unique_key index; .at[key, Detail] can yield a Series, making the truthiness check ambiguous or raising."
+    },
+    {
+      "category": "latent_bug",
+      "title": "legacy_rows_in_range never counts legacy rows",
+      "file": "scripts/forexfactory/cache_validation.py:161",
+      "description": "The field is computed with the same missing-source expression as missing_source_rows instead of inspecting schema_source, so the report is misleading."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Corrupt CSV cache is silently replaced by an empty frame",
+      "file": "scripts/forexfactory/csv_util.py:38",
+      "description": "read_existing_data swallows every parse error and returns an empty frame, so a later atomic write can erase recoverable history."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Malformed HTML leaks cell state across rows",
+      "file": "scripts/forexfactory/providers/forexfactory_html.py:47",
+      "description": "current_cell is cleared only on </td> and </tr>, never at <tr> start; a malformed row that never closes its cell leaves stale column state that the next row can inherit."
+    },
+    {
+      "category": "safety",
+      "title": "Unbounded HTTP responses and no fetch timeout cap",
+      "file": "scripts/forexfactory/providers/http.py:37",
+      "description": "urlopen reads the whole body into memory with only a socket timeout; a huge or slow response can exhaust memory or stall the CLI."
+    },
+    {
+      "category": "architecture",
+      "title": "MetaTrader5 import hard-couples replay engine to the broker terminal",
+      "file": "bar_replay.py:1",
+      "description": "Importing bar_replay requires MetaTrader5 even for pure PnL/replay logic and makes deterministic testing impossible; the Rust port separates BarFeed from the engine."
+    },
+    {
+      "category": "performance",
+      "title": "Per-access pandas iloc indexing in the replay hot loop",
+      "file": "bar_replay.py:65",
+      "description": "Every bar/price/timestamp read goes through pandas iloc, allocating Series wrappers; a flat Vec<Bar> removes that overhead."
+    },
+    {
+      "category": "hygiene",
+      "title": "Silently swallowed cache read/write exceptions",
+      "file": "scripts/get_forexfactory_calendar.py:46",
+      "description": "Cache read and write failures are ignored with bare except blocks, hiding disk-full and permission errors from operators."
+    },
+    {
+      "category": "hygiene",
+      "title": "Invalid --start date raises a traceback instead of a CLI error",
+      "file": "scripts/get_forexfactory_calendar.py:49",
+      "description": "datetime.strptime is called outside error handling, so a malformed date aborts with a stack trace rather than a usage message."
+    },
+    {
+      "category": "hygiene",
+      "title": "Dead validation helpers remain in the module",
+      "file": "scripts/forexfactory/cache_validation.py:88",
+      "description": "_parse_iso_date, _canonical_datetime_series, _canonical_date_series and _missing_key_mask are unused but suggest incomplete wiring."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Proxy bodies are never validated",
+      "file": "api/nvidia.ts",
+      "description": "nvidia/transcribe/finnhub/fmp forward arbitrary JSON (clamping only max_tokens); no schema validation."
+    },
+    {
+      "category": "latent_bug",
+      "title": "candlesHandler empty-bars retry uses closed session",
+      "file": "api/_lib/candlesHandler.ts",
+      "description": "Retry calls session.send after session.close() and session=null; port documents the bug and keeps one retry through the trait."
+    },
+    {
+      "category": "latent_bug",
+      "title": "economic-calendar range filter silently returns all events",
+      "file": "api/economic-calendar.ts",
+      "description": "If the date filter matches nothing, all weekly events are returned. Preserved for parity, flagged here."
+    },
+    {
+      "category": "latent_bug",
+      "title": "verifyApiKey swallows lookup transport errors",
+      "file": "api/_lib/apiKeys.ts",
+      "description": "Supabase fetch failure collapses to 401 invalid_api_key rather than 503. Preserved and documented."
+    },
+    {
+      "category": "architecture",
+      "title": "All upstream I/O is implicit global fetch",
+      "file": "api/_lib/auth.ts",
+      "description": "Auth/rate-limit/harvest/proxies call global fetch or the Supabase SDK directly; Rust puts every call behind an Upstream trait."
+    },
+    {
+      "category": "performance",
+      "title": "Per-request Supabase client construction",
+      "file": "api/_lib/auth.ts",
+      "description": "createClient on every request in auth/rateLimit; Rust uses one reqwest client in AppState."
+    },
+    {
+      "category": "hygiene",
+      "title": "candlesHandler mixes auth, WS trendbars, portfolio, audit",
+      "file": "api/_lib/candlesHandler.ts",
+      "description": "Split into auth/apikey validation + Upstream::ctrader_candles seam (Phase 2b) instead of porting the closed-session bug."
+    },
+    {
+      "category": "safety",
+      "title": "Streaming proxy header handling is ad hoc",
+      "file": "api/nvidia.ts",
+      "description": "Rust forwards upstream status/headers minus hop-by-hop set and buffers non-stream bodies; SSE streaming is partial (documented)."
+    },
+    {
+      "category": "latent_bug",
+      "title": "trade.ts open path: toVolumeCents throw maps to opaque 500",
+      "file": "api/ctrader/trade.ts:1283",
+      "description": "Invalid/negative volume throws inside try and surfaces as generic 500; Rust preserves the 500 but tests the exact message."
+    },
+    {
+      "category": "latent_bug",
+      "title": "trade.ts side fallback: any non-sell side becomes buy",
+      "file": "api/ctrader/trade.ts:1274",
+      "description": "rawSide==='sell'?2:1, so 'BUY '/'hold' silently become buy; preserved for parity and documented in tests."
+    },
+    {
+      "category": "safety",
+      "title": "WS session in trade.ts has onEvent/heartbeat but send() has no per-request timeout",
+      "file": "api/ctrader/trade.ts:158",
+      "description": "A hung broker reply hangs the invocation; Rust adds a bounded send timeout (documented deviation)."
+    },
+    {
+      "category": "architecture",
+      "title": "Token mint logic duplicated in trade.ts and ctraderSession.ts",
+      "file": "api/_lib/ctraderSession.ts:148",
+      "description": "Two copies of cache/lease/mint/refreshed-persist; Rust ports one ctrader_token service used by all handlers."
+    },
+    {
+      "category": "safety",
+      "title": "stream_spots leaks: cleanup only on req/res close",
+      "file": "api/ctrader/trade.ts:950",
+      "description": "Rust SSE stream owns the session and closes on stream drop; buffered ready semantics preserved."
+    },
+    {
+      "category": "latent_bug",
+      "title": "accounts.ts has no method check (any method lists accounts)",
+      "file": "api/ctrader/accounts.ts:164",
+      "description": "Preserved: route accepts any method except OPTIONS handling."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Unvalidated symbol/timeframe interpolated into bridge URLs",
+      "file": "vps-manager-main.py:214",
+      "description": "symbol and timeframe f-string interpolated into MT5 bridge paths/queries with no validation or encoding; path traversal and query smuggling reach a trading bridge. Rust: whitelist + percent-encode, 422 on hostile values (documented divergence)."
+    },
+    {
+      "category": "latent_bug",
+      "title": "get_system_info memory guard off-by-one (len>=3 reads parts[3])",
+      "file": "vps-manager-main.py:142",
+      "description": "3-column free -m line raises IndexError -> plain 500 from diagnostics. Rust preserves for parity; fix is requiring >=4 columns."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Optional body defaults (CredentialsBody=None, SyncBody=None) -> 500 on missing body",
+      "file": "vps-manager-main.py:238",
+      "description": "Absent/null JSON body raises AttributeError -> plain-text 500, probed via TestClient. Rust preserves plain 500 for these two endpoints; required-model endpoints return pydantic-style 422."
+    },
+    {
+      "category": "safety",
+      "title": "VPS_API_KEY defaults to change-me",
+      "file": "vps-manager-main.py:27",
+      "description": "Shipped insecure default shared key. Rust preserves default for parity (real deployments set env); auth uses constant-time compare like hmac.compare_digest."
+    },
+    {
+      "category": "latent_bug",
+      "title": "positions.get assumes dict; non-dict bridge payload 500s sync paths",
+      "file": "vps-manager-main.py:277",
+      "description": "broker_sync -> 500 detail Sync failed + auth_failed state; legacy sync -> plain 500. Rust preserves both branches."
+    },
+    {
+      "category": "architecture",
+      "title": "Subprocess + bridge HTTP behind traits with argv whitelist",
+      "file": "vps-manager-main.py:114",
+      "description": "run_cmd and proxy_to_bridge are the only external effects; Rust puts both behind CommandRunner/BridgeClient traits, validates every argv against an exact whitelist (pgrep/uptime/free forms), no shell anywhere, mocks in all tests."
+    },
+    {
+      "category": "latent_bug",
+      "title": "avgWin mixes BE profits into win average",
+      "file": "lib/statsUtils.ts:32",
+      "description": "avgWin = grossProfit/wins.length where grossProfit sums all pnl>0 trades including BE trades with positive pnl, inflating avgWin and expectancy. Port preserves; fix is a TS decision."
+    },
+    {
+      "category": "latent_bug",
+      "title": "validRealizedRCount uses stopLoss>0 price check, not risk validity",
+      "file": "lib/statsUtils.ts:225",
+      "description": "Count requires finite stopLoss>0 (a price), while avgRealizedR requires calculatePnLAtPrice(sl) finite nonzero; counts can disagree (e.g. entry==sl but sl>0). Preserved."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Drawdown peak init 0 hides underwater start",
+      "file": "lib/statsUtils.ts:129",
+      "description": "Equity starts at 0 and peak at 0, so a losing-first strategy reports drawdown from 0, not from starting balance; percentage DD only exists in DrawdownOverTimeWidget. Preserved both."
+    },
+    {
+      "category": "latent_bug",
+      "title": "Dashboard profitFactor capped at string 9.9, statsUtils returns Infinity",
+      "file": "components/Dashboard.tsx:690",
+      "description": "Two surfaces disagree: Dashboard quick stats use wins/losses-only gross and cap PF to '9.9' string; calculateStats can return Infinity. Both ported verbatim."
+    },
+    {
+      "category": "performance",
+      "title": "calculateStats rescans array ~15 times",
+      "file": "lib/statsUtils.ts:15",
+      "description": "Repeated filter/reduce passes plus per-trade calculatePnLAtPrice for realized R; single-pass Rust port is O(n log n) for sort only, O(n) otherwise."
+    },
+    {
+      "category": "architecture",
+      "title": "Session logic duplicated with different labels and tz rules",
+      "file": "lib/trade-calculations.ts:170",
+      "description": "getSessionFromTime (London Session...) vs SessionWidgets getTradeSession (Asian/London/...) vs SAST hour in timeUtils. Port all three semantics separately, SAST=+02:00 default only."
+    },
+    {
+      "category": "latent_bug",
+      "title": "safeDateKey drops non-ISO dates from daily stats silently",
+      "file": "lib/statsUtils.ts:10",
+      "description": "Daily PnL/streaks skip trades whose date is not YYYY-MM-DD, but netProfit includes them, so avgDailyPnL can exceed sum of daily buckets. Preserved."
+    },
+    {
+      "category": "hygiene",
+      "title": "Hourly widget crashes on hour>23 from time-only strings",
+      "file": "components/analytics/SessionWidgets.tsx:209",
+      "description": "stats[hour] undefined for hour 24-99 from getSastHourFromTime time-only path. Rust port guards and documents the divergence."
+    }
+  ],
+  "test_iterations": [
+    {
+      "iteration": 1,
+      "total": 0,
+      "passed": 0,
+      "failed": 0,
+      "coverage_pct": 0.0,
+      "clippy_warnings": 2,
+      "failures_summary": "Compile fail: stray #[serde] attr in summary.rs, PairStats missing Clone.",
+      "fix_applied": "Removed attr; derived Clone."
+    },
+    {
+      "iteration": 2,
+      "total": 0,
+      "passed": 0,
+      "failed": 0,
+      "coverage_pct": 0.0,
+      "clippy_warnings": 0,
+      "failures_summary": "Test compile fail (39 then 13 then 9 errors): integer literals passed to f64 test helpers, temporary array borrow.",
+      "fix_applied": "Generic Into<f64> test helpers, float literals, named binding."
+    },
+    {
+      "iteration": 3,
+      "total": 21,
+      "passed": 19,
+      "failed": 2,
+      "coverage_pct": 0.0,
+      "clippy_warnings": 0,
+      "failures_summary": "9.5% failed (2/21): entry_price missing serde rename entryPrice (silently 0); session test expectation wrong vs TS regex order (London before Overlap).",
+      "fix_applied": "Added rename=entryPrice; corrected test to TS semantics (London/NY Overlap -> London)."
+    },
+    {
+      "iteration": 4,
+      "total": 24,
+      "passed": 24,
+      "failed": 0,
+      "coverage_pct": 0.0,
+      "clippy_warnings": 6,
+      "failures_summary": "Tests pass 24/24 but clippy -D warnings: 4 unnecessary casts, manual range contains, unused mut.",
+      "fix_applied": "Removed casts, range contains idiom, dropped mut."
+    },
+    {
+      "iteration": 5,
+      "total": 24,
+      "passed": 24,
+      "failed": 0,
+      "coverage_pct": 0.0,
+      "clippy_warnings": 3,
+      "failures_summary": "LOC split (stats.rs 607, trade.rs 482 >400): 3 compile errors in extraction (tuple field names, &&[f64] iter).",
+      "fix_applied": "Split trade_time.rs/stats_ser.rs/stats_agg.rs + tests/stats_unit.rs; fixed names/iterator. Final: 24/24 pass, clippy 0, fmt clean, all files <=400 LOC."
+    },
+    {
+      "iteration": 6,
+      "total": 20,
+      "passed": 16,
+      "failed": 4,
+      "coverage_pct": null,
+      "clippy_warnings": 0,
+      "failures_summary": "Phase2b iter2: 16/20 route tests pass; 4 fail on Number(42.0) vs 42 JSON serialization of ids.",
+      "fix_applied": "int_or_float() serializes whole floats as JSON integers in id/payload fields."
+    },
+    {
+      "iteration": 7,
+      "total": 170,
+      "passed": 170,
+      "failed": 0,
+      "coverage_pct": null,
+      "clippy_warnings": 0,
+      "failures_summary": "Phase2b iter3: full workspace cargo test green (170 passed incl doc-tests; jfx_api lib 35 + parity 7 + routes 8+5+9+7+4); clippy -D warnings clean; fmt clean; all files <=400 LOC after module splits.",
+      "fix_applied": "Module splits (trade actions/auth/flow/open/read/manage/stream, ctrader splits, trading_locks splits, reqwest store split, test split); unused-import cleanup."
+    }
+  ],
+  "parity_iterations": [
+    {
+      "iteration": 1,
+      "seeds_tested": 2337,
+      "seeds_passed": 2335,
+      "max_abs_error": "2.0 (2 checks failed)",
+      "divergence_cause": "Date-only openTime: JS new Date('YYYY-MM-DD') is UTC midnight -> SAST hour 2; port returned naive hour 0. 2335/2337 checks (incl. 5x200-trade random sets + handcrafted edges).",
+      "fix_applied": "sast_hour_from_time treats date-only as UTC instant converted to SAST."
+    },
+    {
+      "iteration": 2,
+      "seeds_tested": 2337,
+      "seeds_passed": 2337,
+      "max_abs_error": "9.095e-13 (<=1e-9 abs+rel tol)",
+      "divergence_cause": "None \u2014 2337/2337 checks match within tolerance; Infinity profitFactor matched via sentinel revival.",
+      "fix_applied": "Verified equivalence: original TS (esbuild bundle) vs WASM on identical fixtures."
+    },
+    {
+      "iteration": 3,
+      "seeds_tested": 31,
+      "seeds_passed": 31,
+      "max_abs_error": "n/a - exact JSON/status parity (no float tolerance needed; whole-float ids serialize as integers)",
+      "divergence_cause": "None after iter2 fix: 11 ported tradingLocks.test.ts cases + 20 route-shape cases match TS status codes, error strings and JSON shapes.",
+      "fix_applied": "int_or_float parity fix; verified again in full workspace run."
+    }
+  ],
+  "benchmarks": [
+    {
+      "stage": "legacy_baseline",
+      "label": "Phase4 legacy TS baseline (esbuild bundle, Node, calculateStats on 10k trades, best-of-5)",
+      "wall_time_ms": 49.3,
+      "peak_rss_mb": 120.0,
+      "speedup": 1.0,
+      "notes": "Original lib/statsUtils.ts bundled unmodified; in-process best-of-5. RSS not separately measured for the shared Node harness process."
+    },
+    {
+      "stage": "safe_rust",
+      "label": "Phase4 safe_rust native release (calculate_stats, 10k trades, best-of-5)",
+      "wall_time_ms": 8.05,
+      "peak_rss_mb": 8.9,
+      "speedup": 6.12,
+      "notes": "Native release bench_stats example; checksum -38956.71. Peak RSS 8.9MB VmHWM of the bench binary."
+    },
+    {
+      "stage": "soa_simd",
+      "label": "Phase4 soa_simd WASM (wasm-pack release + wasm-opt, 10k trades incl JSON codec, best-of-5)",
+      "wall_time_ms": 48.96,
+      "peak_rss_mb": 120.0,
+      "speedup": 1.01,
+      "notes": "WASM compute is inside the 48.96ms; JSON stringify/parse dominates at this size. Native single-pass layout is the SoA-style kernel (no explicit SIMD intrinsics; forbid(unsafe_code) forbids portable simd intrinsics lane tricks requiring unsafe in practice)."
+    },
+    {
+      "stage": "pgo_lto",
+      "label": "Phase4 PGO attempt blocked (profraw v11 vs llvm-profdata v10), native fallback",
+      "wall_time_ms": 8.85,
+      "peak_rss_mb": 8.9,
+      "speedup": 5.57,
+      "notes": "Instrumented build ran clean (11.58ms instrumented); llvm-profdata-22 rejects v11 profraw. Fallback -Ctarget-cpu=native rebuild measured 8.85ms (within noise of 8.05ms baseline); fat LTO already on in workspace release profile."
+    },
+    {
+      "stage": "legacy_baseline",
+      "label": "Phase3 legacy Python baseline (TestClient, mocked externals)",
+      "wall_time_ms": 580.9,
+      "peak_rss_mb": 66.9,
+      "speedup": 1.0,
+      "notes": "400 requests (200x diagnostics + 200x health) via FastAPI TestClient with mocked bridge/subprocess; in-process, no real network"
+    },
+    {
+      "stage": "safe_rust",
+      "label": "Phase3 safe_rust release binary probe",
+      "wall_time_ms": 3854.4,
+      "peak_rss_mb": 5.6,
+      "speedup": 0.15,
+      "notes": "Release binary 4.3MB (fat LTO from workspace profile), 44s release build. Probe: 400 real HTTP requests to loopback binary (bridge refused + real pgrep/uptime/free subprocesses per diagnostics) wall 3854ms not comparable to mocked in-process legacy; peak RSS 5.6MB VmHWM vs legacy 66.9MB"
+    },
+    {
+      "stage": "soa_simd",
+      "label": "Phase3 soa_simd N/A (IO-bound)",
+      "wall_time_ms": 3854.4,
+      "peak_rss_mb": 5.6,
+      "speedup": 0.15,
+      "notes": "N/A documented: no numeric kernels; work is JSON/proxy/subprocess IO. No SoA/SIMD change made or claimed."
+    },
+    {
+      "stage": "pgo_lto",
+      "label": "Phase3 PGO attempt blocked (profraw v11 vs llvm-profdata v10), native fallback",
+      "wall_time_ms": 3737.4,
+      "peak_rss_mb": 5.6,
+      "speedup": 0.16,
+      "notes": "Real PGO attempted: profile-generate build + full 41-case parity workload ran clean on instrumented mock server; merge rejected by llvm-profdata-20/21/22 (rustc LLVM 23.1.5 writes profraw v11, tools expect v10) - same blocker as Phase 2b. Fallback -Ctarget-cpu=native rebuild: 3737ms probe wall (vs 3854 generic, noise-level), RSS 5.6MB"
+    },
+    {
+      "stage": "legacy_baseline",
+      "label": "1. Legacy Python Baseline (FF saved-html + bar_replay harness)",
+      "wall_time_ms": 730.0,
+      "peak_rss_mb": 87.18,
+      "speedup": 1.0,
+      "notes": "Combined wall time of forex factory saved-html scrape (420ms, 87MB) and stubbed bar replay harness (310ms, 83MB) on Linux."
+    },
+    {
+      "stage": "safe_rust",
+      "label": "Phase2b safe_rust release build",
+      "wall_time_ms": 2000.0,
+      "peak_rss_mb": 7.7,
+      "speedup": 0.36,
+      "notes": "Release binary (fat LTO, codegen-units=1) 7.3MB; 2s startup probe RSS 7868KB. IO-bound handlers: startup RSS is the honest metric."
+    },
+    {
+      "stage": "soa_simd",
+      "label": "3. Struct-of-Arrays (SoA) & Zero-Alloc Tuning",
+      "wall_time_ms": 3.67,
+      "peak_rss_mb": 7.2,
+      "speedup": 198.91,
+      "notes": "No SoA/SIMD change: scalar string and f64 kernels; flat Vec<Bar> already avoids per-access allocation."
+    },
+    {
+      "stage": "pgo_lto",
+      "label": "Phase2b PGO fallback (llvm-profdata mismatch)",
+      "wall_time_ms": 2000.0,
+      "peak_rss_mb": 7.9,
+      "speedup": 0.36,
+      "notes": "Real PGO blocked: rustc 1.100 (LLVM 23.1.5) writes profraw v11; available llvm-profdata-20/-22 expect v10 (merge rejected all profiles, verified). Fallback -Ctarget-cpu=native build measured: RSS 8120KB, binds and serves; workspace release profile already uses fat LTO."
+    }
+  ],
+  "time_buckets": [
+    {
+      "bucket": "discovery",
+      "label": "Discovery & Baseline Capture",
+      "minutes": 1,
+      "color": "bg-sky-400"
+    },
+    {
+      "bucket": "blueprint",
+      "label": "Deep Audit & 6-Section Blueprint",
+      "minutes": 17,
+      "color": "bg-indigo-400"
+    },
+    {
+      "bucket": "rewrite",
+      "label": "Safe Rust Rewrite & Modularization",
+      "minutes": 18,
+      "color": "bg-emerald-400"
+    },
+    {
+      "bucket": "test_heal",
+      "label": "Test Generation & Self-Healing Loop",
+      "minutes": 8,
+      "color": "bg-amber-400"
+    },
+    {
+      "bucket": "parity",
+      "label": "A/B Differential Parity Verification",
+      "minutes": 10,
+      "color": "bg-cyan-400"
+    },
+    {
+      "bucket": "pgo_bench",
+      "label": "PGO Profiling & Criterion Benchmarks",
+      "minutes": 11,
+      "color": "bg-violet-400"
+    }
+  ],
+  "scorecard": [
+    {
+      "id": "speed",
+      "title": "Speed & PGO Throughput",
+      "icon": "\u26a1",
+      "before_score": 100,
+      "before_grade": "A+",
+      "before_label": "49.3 ms (1.0x)",
+      "after_score": 1,
+      "after_grade": "F",
+      "after_label": "2000.0 ms (0.02x)",
+      "delta_badge": "0.02x Slower",
+      "explanation": "Wall-clock runtime comparison across baseline, Struct-of-Arrays (SoA) layout, and LLVM Profile-Guided Optimization (PGO)."
+    },
+    {
+      "id": "memory",
+      "title": "Memory Efficiency (RSS)",
+      "icon": "\ud83d\udcbe",
+      "before_score": 7,
+      "before_grade": "F",
+      "before_label": "120.0 MB Peak RSS",
+      "after_score": 98,
+      "after_grade": "A+",
+      "after_label": "7.9 MB Peak RSS",
+      "delta_badge": "-93.4% RAM",
+      "explanation": "Peak resident memory footprint with pre-allocated workspace buffers and zero hot-loop heap allocations."
+    },
+    {
+      "id": "safety",
+      "title": "Memory Safety (Unsafe Audit)",
+      "icon": "\ud83d\udee1\ufe0f",
+      "before_score": 48,
+      "before_grade": "F",
+      "before_label": "13 Pointer/State Hazards",
+      "after_score": 100,
+      "after_grade": "A+",
+      "after_label": "0 Unsafe Blocks",
+      "delta_badge": "100% Safe Rust",
+      "explanation": "Compile-time memory safety enforced via #![forbid(unsafe_code)], eliminating raw pointer and buffer hazards."
+    },
+    {
+      "id": "parity",
+      "title": "Output Parity & Determinism",
+      "icon": "\ud83c\udfaf",
+      "before_score": null,
+      "before_grade": "N/A",
+      "before_label": "Not measured",
+      "after_score": 100,
+      "after_grade": "A+",
+      "after_label": "100.0% across 31 Seeds",
+      "delta_badge": "100.0% Verified",
+      "explanation": "Automated A/B differential harness verified output equivalence across 31 deterministic seeds."
+    },
+    {
+      "id": "quality",
+      "title": "Code Quality & Test Coverage",
+      "icon": "\u2705",
+      "before_score": null,
+      "before_grade": "N/A",
+      "before_label": "Not measured",
+      "after_score": 0,
+      "after_grade": "F",
+      "after_label": "0.0% Coverage",
+      "delta_badge": "0 Warnings \u2022 0.0% Cov",
+      "explanation": "Unit, integration, doc-tests, and property-based proptest suites with clippy -D warnings verification."
+    },
+    {
+      "id": "hygiene",
+      "title": "Code Hygiene & Documentation",
+      "icon": "\ud83d\udcda",
+      "before_score": 52,
+      "before_grade": "D",
+      "before_label": "6.7% Comments \u2022 491 Max LOC",
+      "after_score": 81,
+      "after_grade": "B+",
+      "after_label": "11.8% Docs \u2022 384 Max LOC",
+      "delta_badge": "+76% Docs",
+      "explanation": "Public types and functions documented with rustdoc and runnable doc-tests, targeting <=400 LOC per file."
+    },
+    {
+      "id": "simplicity",
+      "title": "Cognitive Simplicity",
+      "icon": "\ud83e\udde9",
+      "before_score": 48,
+      "before_grade": "F",
+      "before_label": "Depth 9 \u2022 24 LOC/Fn",
+      "after_score": 88,
+      "after_grade": "A-",
+      "after_label": "Depth 5 \u2022 18 LOC/Fn",
+      "delta_badge": "-25% Fn Size",
+      "explanation": "Decomposed deeply nested monolithic functions and mutable globals into small, composable functions."
+    },
+    {
+      "id": "cost",
+      "title": "Compute Throughput Efficiency",
+      "icon": "\u2601\ufe0f",
+      "before_score": null,
+      "before_grade": "N/A",
+      "before_label": "Not measured",
+      "after_score": 0,
+      "after_grade": "F",
+      "after_label": "0.02x Throughput / Node",
+      "delta_badge": "+3957% Compute Hrs",
+      "explanation": "Measured execution speedup and memory reduction per node across benchmark stages."
+    }
+  ],
+  "roi": {
+    "total_ai_minutes": 65,
+    "total_ai_hours": 1.08,
+    "active_buckets_count": 6
+  },
+  "spotlight": {
+    "explanation": "calculateStats rescanned the trade array ~15 times in TS (separate filter/reduce passes, per-trade PnL-at-stop-loss for realized R). The Rust port is one input-order pass plus one stable chronological sort, preserving summation order so floats match to 9e-13.",
+    "legacy_file": "lib/statsUtils.ts:15",
+    "legacy_code": "const grossProfit = safeTrades.filter(...).reduce(...); const netProfit = safeTrades.reduce(...); // ~15 passes",
+    "rust_file": "rust/crates/jfx_stats/src/stats.rs:103",
+    "rust_code": "pub fn calculate_stats(trades: &[TradeInput]) -> TradeStats { /* single pass accumulators */ }"
+  },
+  "story_phase2a": {
+    "headline": "Phase 2a: The JFX API Grows a Rust Heart",
+    "intro": "I ported the Phase 2a Vercel handlers to a safe Axum server without touching the TypeScript originals or the Phase 2b cTrader grant chain. Every upstream call now goes through one trait, so the whole surface is testable offline.",
+    "ch1_narrative": "Discovery: 2,320 lines across auth, rate-limit, API keys, candles/harvest, calendar, Finnhub/FMP, NVIDIA/Zen, transcribe. I logged eight opportunities including four latent bugs (unvalidated proxy bodies, the closed-session retry in candlesHandler, the calendar filter that returns everything, and verifyApiKey swallowing transport errors).",
+    "ch2_narrative": "Blueprint: one crate jfx_api with config, auth, ratelimit, apikeys, jfxkey, harvest, cors, a handlers module per route family, and an Upstream trait with a reqwest implementation plus a mock. Broker WS and the harvest tick are explicit Phase 2b seams, not silent stubs.",
+    "ch3_narrative": "Rewrite: I ported route semantics exactly (status codes, error strings, Retry-After, clamps, cache TTL, degraded-local rate limiting) and kept the TS quirks where parity demands them. Two self-healing iterations fixed the PAT-format bug, the empty-query extractor, and a clippy/MSRV pass; files were split to stay under 400 lines.",
+    "ch4_narrative": "Verification: 29 new jfx_api tests (ported apiKeys vitest cases plus oneshot route tests per endpoint) and 7 parity fixtures against the node driver all pass; clippy is clean with -D warnings and fmt is clean. Handler parity needing real credentials is reported per endpoint instead of faked.",
+    "ch5_narrative": "Outcome: a 4.4MB release binary that binds PORT and fails closed without Supabase env, mirroring TS. PGO was not run in budget (llvm-profdata exists but no workload profile); the release profile already uses fat LTO. Remaining gaps: SSE streaming is buffered, broker sessions are Phase 2b."
+  },
+  "scope_summary_phase2a": "Phase 2a jfx_api: auth, rate-limit, API keys, candles, calendar, Finnhub, FMP, NVIDIA/Zen, transcribe, logout (Axum; broker WS = Phase 2b seam)",
+  "phase2b": {
+    "scope": "api/ctrader/trade.ts, exchange.ts, refresh.ts, accounts.ts, api/_lib/ctraderHarvester.ts, ctraderSession.ts, tradingLocks.ts (+test)",
+    "crate": "rust/crates/jfx_api (extended, Phase 2a intact)",
+    "tests": {
+      "workspace_passed": 170,
+      "jfx_api_new_route_tests": 20,
+      "trading_locks_ported_cases": 11,
+      "harvester_session_tests": 2
+    },
+    "clippy": "clean (-D warnings)",
+    "fmt": "clean",
+    "unsafe_blocks": 0,
+    "max_file_loc_code": 371,
+    "files_under_400_pct": 100.0,
+    "parity": "31/31 exact JSON/status cases (11 locks + 20 routes); live-broker parity not exercised (safety)",
+    "pgo": "blocked: llvm-profdata v10 vs rustc LLVM23 profraw v11; -Ctarget-cpu=native fallback built and measured (RSS 8120KB)",
+    "incomplete": [
+      "live cTrader smoke test not run (would place real orders) - WS session implemented from TS framing, mock-verified only",
+      "harvest_tick production execution still Phase-2a seam (service-session layer ported+tested; cron tick wiring not in 2b scope files)",
+      "branch coverage not measured (no llvm-cov run); scan reports 0.0",
+      "stream_spots live event path untested against real broker (mock emits no events)"
+    ]
+  },
+  "story_phase3": {
+    "headline": "Phase 3: The VPS Manager Gets a Whitelisted Process Runner",
+    "ch1_narrative": "Discovery: 387 LOC of FastAPI standing in front of a local MT5 bridge. I probed it live with TestClient and mocks and measured the shapes everyone assumes: pydantic 422 entries, auth before validation, CORS reflecting Origin because credentials are on, plain-text 500s with no CORS headers. The latent bugs were the story: symbols interpolated raw into bridge URLs, a free -m parser that reads column 4 under a >=3 guard, missing-body 500s on the two '= None' endpoints, and a shipped default API key of change-me.",
+    "ch2_narrative": "Blueprint: one new crate, vps_manager. Bridge HTTP behind a BridgeClient trait, host commands behind a CommandRunner trait whose validate_argv whitelist admits exactly four argv forms and nothing else - no shell anywhere. Auth is a constant-time compare in middleware so 401 still beats 422. The three FastAPI response styles (detail JSON, 422 list, plain 500) became one error enum, and the preserved bugs are preserved on purpose, parity being the point.",
+    "ch3_narrative": "Verification crucible: iteration 1 did not compile (a borrowed Request across an await is not Send, plus a borrow-then-move). Iteration 2 was clippy-cleaning. Iteration 3 was the LOC census forcing validate.rs and the route tests to split. Iteration 4: 195/195 workspace tests, clippy -D warnings and fmt clean, every file <=400 LOC, zero unsafe.",
+    "ch4_narrative": "Parity: the same 41 requests ran against Python TestClient mocks and the Rust mock-backed server over real HTTP. First pass: 39 exact, 2 real bugs of mine (account last_sync_at null-vs-now, absolute redirect Location). Second pass: 39 exact-match plus 2 labelled security divergences where Rust rejects hostile bridge-URL input that Python proxies or 404s. Nothing hidden.",
+    "ch5_narrative": "Outcome: release binary 4.3MB, 5.6MB peak RSS against Python's 67MB in the probe. Real PGO was attempted - instrumented build, full parity workload, clean profraw - and blocked by the same llvm-profdata version mismatch as Phase 2b (v11 profile, v10 tools); the -Ctarget-cpu=native fallback measured noise-level difference, honestly reported."
+  },
+  "scope_summary_phase3": "Phase 3 VPS manager: vps-manager-main.py (FastAPI MT5 bridge manager) ported to rust/crates/vps_manager Axum binary vps-manager; BridgeClient/CommandRunner traits, argv whitelist, constant-time X-API-Key auth, Starlette-faithful CORS, pydantic-style 422 parity",
+  "census_phase3": {
+    "before": {
+      "scanned": true,
+      "files": 38,
+      "code_loc": 3404,
+      "comment_loc": 228,
+      "comment_pct": 6.7,
+      "max_file_loc": 491,
+      "avg_file_loc": 96,
+      "files_under_400_pct": 97.4,
+      "doc_tests": 0,
+      "max_nesting_depth": 9,
+      "avg_fn_loc": 24,
+      "hazards_count": 13,
+      "latent_bugs_found": 22
+    },
+    "after": {
+      "scanned": true,
+      "files": 20,
+      "code_loc": 2822,
+      "comment_loc": 471,
+      "comment_pct": 16.7,
+      "max_file_loc": 376,
+      "avg_file_loc": 165,
+      "files_under_400_pct": 100.0,
+      "doc_tests": 3,
+      "max_nesting_depth": 6,
+      "avg_fn_loc": 20,
+      "unsafe_blocks": 0,
+      "forbid_unsafe": true,
+      "branch_coverage_pct": 0.0,
+      "clippy_warnings": 3
+    }
+  },
+  "spotlight_phase3": {
+    "explanation": "run_cmd + f-string bridge URLs become a whitelist-validated CommandRunner trait and percent-encoded proxy paths; every argv and URL component is checked before use, and tests inject recording mocks so no test spawns a process or touches the network",
+    "legacy_file": "vps-manager-main.py:114",
+    "legacy_code": "def run_cmd(cmd: list[str]) -> str: subprocess.run(cmd, capture_output=True, text=True, timeout=10)",
+    "rust_file": "rust/crates/vps_manager/src/runner.rs",
+    "rust_code": "validate_argv: only [pgrep,-f,terminal64.exe|wine.*terminal64], [uptime,-p], [free,-m]; tokio::process::Command argv, no shell"
+  },
+  "story_phase4": {
+    "headline": "Phase 4: The Analytics Maths Moves to WASM \u2014 Bugs and All, Proven to 1e-9",
+    "intro": "I ported the pure trade-statistics maths behind Analytics/Dashboard (calculateStats, PnL-at-price, streaks, drawdown, session/hourly breakdowns) into a pure Rust crate behind wasm-bindgen, with a typed TS wrapper that is not wired into the app yet. The original TS and the WASM agree on 2337/2337 differential checks within 9.1e-13.",
+    "ch1_narrative": "Discovery: the load-bearing pure function was lib/statsUtils.ts::calculateStats (230 lines, ~15 array rescans), fed by trade-calculations PnL-at-price for realized R. I logged 8 latent quirks to preserve rather than fix: avgWin includes BE profits, expectancy mixes denominators, drawdown peak starts at 0, daily buckets drop non-ISO dates, Dashboard caps profit factor to the string '9.9' while statsUtils returns Infinity, and three different session labellings coexist.",
+    "ch2_narrative": "Blueprint: jfx_stats splits into trade/trade_time (input + JS coercion + civil dates), pnl, stats (+stats_agg/stats_ser after the LOC census forced a split), summary (Dashboard/widget inline maths), session (SAST hour + breakdowns), wasm JSON adapters. Every file ends <=400 LOC (max 384), #![forbid(unsafe_code)], 0 unsafe blocks, rustdoc with a runnable doc-test. The TS wrapper revives __INF__ sentinels back to real Infinity so signatures match the originals.",
+    "ch3_narrative": "Verification crucible, 5 logged iterations: compile errors, test-helper type errors, then 19/21 tests \u2014 one real bug of mine (missing serde rename entryPrice silently zeroed entry prices) and one wrong test expectation (TS checks London before Overlap in its session regex). Clippy and the LOC split took iterations 4-5. Final: 24 new tests, 219/219 workspace, clippy -D warnings and fmt clean.",
+    "ch4_narrative": "Parity: the harness bundles the ORIGINAL TS with esbuild and diffs it against the WASM build on handcrafted edge fixtures plus 5 seeded 200-trade sets \u2014 2337 checks. Iteration 1 caught one real divergence (date-only openTime is UTC midnight in JS, so SAST hour 2 not 0); iteration 2 is clean with max abs error 9.1e-13 at 1e-9 tolerance.",
+    "ch5_narrative": "Outcome: 10k trades \u2014 TS 49.3ms, WASM+JSON 49.0ms (codec dominates), native release 8.1ms. Real PGO blocked again by the profraw v11 vs llvm-profdata v10 mismatch; I logged the -Ctarget-cpu=native fallback honestly. wasm-pack pkg is gitignored; wiring the wrapper into Analytics.tsx is a later decision."
+  },
+  "scope_summary_phase4": "Phase 4 WASM analytics core (rust/crates/jfx_stats): calculateStats + PnL/session/streak/drawdown maths, wasm-bindgen JSON API, typed TS wrapper not yet wired in"
+}

@@ -75,6 +75,17 @@ curl -sS -H "X-API-Key: $JFX_KEY" \
   "${JFX_CTRADER_CANDLES_URL:-https://www.jfxjournal.site/api/ctrader/candles}?symbol=EURUSD&timeframe=H1&count=50"
 ```
 
+Chart render (annotated candlestick PNG; requires `trades:read`):
+```bash
+curl -sS -H "X-API-Key: $JFX_KEY" -H "Content-Type: application/json" \
+  -d '{"symbol":"GBPUSD","timeframe":"H1","count":120,"auto":true,"annotations":[{"type":"trade","side":"sell","entry":1.26,"stopLoss":1.266,"takeProfit":1.248}]}' \
+  "${JFX_CHARTS_URL:-https://www.jfxjournal.site/api/charts/render}" -o chart.png
+# Quick auto chart (GET, loads live candles):
+curl -sS -H "X-API-Key: $JFX_KEY" \
+  "${JFX_CHARTS_URL:-https://www.jfxjournal.site/api/charts/render}?symbol=GBPUSD&timeframe=H1&count=120&auto=true" -o chart.png
+```
+Full contract (annotation types, `auto` structure detection, JSON format, error codes): `docs/CHARTS-API.md` in the repo. The same renderer runs offline via the `jfx-chart` CLI (`cargo build -p jfx_chart --bin jfx-chart` in `rust/`).
+
 Portfolio registry (canonical ids for /v1/locks targets; requires `trades:read` or `locks:read`):
 ```bash
 curl -sS -H "X-API-Key: $JFX_KEY" "$JFX_BASE/v1/portfolios"

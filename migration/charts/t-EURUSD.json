@@ -1,0 +1,16 @@
+{
+  "symbol": "EURUSD",
+  "timeframe": "H1",
+  "title": "EURUSD H1 - lower highs, BOS down (live, 2026-12-14)",
+  "auto": true,
+  "annotations": [
+    {
+      "type": "trade",
+      "side": "sell",
+      "entry": 1.0775,
+      "stopLoss": 1.0797,
+      "takeProfit": 1.0731
+    }
+  ],
+  "style": "hark"
+}
